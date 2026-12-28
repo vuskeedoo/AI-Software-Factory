@@ -2,9 +2,25 @@
 
 A local-first engineering platform for taking a feature request from design review to a tested, reviewable change. The goal is to let teams use their own models, infrastructure and deployment tools while keeping control of permissions and releases.
 
-**Current stage** · Repository setup. The local checks and GitHub settings audit work today. The agent runtime, memory store and dashboard are planned.
+**Local developer preview** · Six roles use LangGraph, Ollama and SQLite to produce a reviewable change to a synthetic document service. Approval checkpoints, the private browser console and three Grafana snapshots work locally. The build target is deliberately narrow. It cannot run arbitrary generated code, push a PR or deploy to a real account.
 
-## The demonstration we're building toward
+[Run locally](docs/local-factory.md) · [Master specification](docs/specs/spec.md) · [Architecture](docs/architecture/system-design.md) · [Roadmap](docs/roadmap/implementation-roadmap.md) · [Security](SECURITY.md) · [Apache 2.0](LICENSE)
+
+## Quick start on Windows
+
+Use Python 3.12 and a trusted checkout. After dependency preparation, the scripted fixture can reach both decision points without a model or cloud connection.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.lock
+.\.venv\Scripts\python.exe -m pip install --no-deps --no-build-isolation -e .
+.\.venv\Scripts\factory.exe doctor
+.\.venv\Scripts\factory.exe start
+```
+
+Open [the local console](http://127.0.0.1:8765). In a second terminal in this directory run `.\.venv\Scripts\factory.exe login`. Use the one-time code with the name `operator`. Choose **New request** and the default export. Use an installed Qwen3 model for live reasoning or select **fixture** for scripted responses. See [the build prerequisites](docs/local-factory.md) before approving implementation.
+
+## The demonstration
 
 Ask the factory to add a data export to a sample service. It should establish who may export data, agree on a capacity target and define a rollback condition before it writes code.
 
