@@ -89,13 +89,17 @@ def checkov_installation():
     )
     if not checks:
         raise ValueError("Missing Kubernetes checks")
-    return package["Version"], [
-        records[0],
-        metadata,
-        root / "main.py",
-        root / "version.py",
-        *checks,
-    ]
+    return (
+        package["Version"],
+        site,
+        [
+            records[0],
+            metadata,
+            root / "main.py",
+            root / "version.py",
+            *checks,
+        ],
+    )
 
 
 def environment(code):
@@ -106,7 +110,7 @@ def environment(code):
         for name in ("demo.yaml", "export_service.py", "verify_export.py", "probe.py", "gates.rego")
     ]
     paths.extend([LOCK, Path(__file__), ASSETS.parent / "sandbox.py", cache / "db" / "trivy.db"])
-    _, distribution = checkov_installation()
+    _, package_root, distribution = checkov_installation()
     paths.extend(distribution)
     for name in ("checkov", "opa", "trivy"):
         for command in tool(name):
@@ -116,7 +120,7 @@ def environment(code):
         meta = path.stat()
         return _binary_digest(path, meta.st_size, meta.st_mtime_ns)
 
-    relative_names = [p.relative_to(distribution[0].parent.parent).as_posix() for p in distribution]
+    relative_names = [p.relative_to(package_root).as_posix() for p in distribution]
     return fingerprint([code, db, sys.version, relative_names, [digest(p) for p in paths]])
 
 

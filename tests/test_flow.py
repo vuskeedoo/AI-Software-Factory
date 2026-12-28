@@ -492,7 +492,7 @@ def test_staged_deletion_is_preserved_after_interrupted_write(store, checks, mon
 
 
 def test_reject_contradictory_checkov_and_opa(monkeypatch):
-    monkeypatch.setattr(gates, "checkov_installation", lambda: ("test", []))
+    monkeypatch.setattr(gates, "checkov_installation", lambda: ("test", None, []))
     monkeypatch.setattr(gates, "environment", lambda code: "current")
     monkeypatch.setattr(gates, "database", lambda cache: "test")
     report = {
