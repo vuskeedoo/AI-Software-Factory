@@ -80,7 +80,13 @@ def checkov_installation():
     if package["Name"] != "checkov" or not package["Version"]:
         raise ValueError("Invalid Checkov package")
     root = site / "checkov"
-    checks = sorted((root / "kubernetes").rglob("*.py"))
+    checks = sorted(
+        path
+        for path in (root / "kubernetes").rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and path.suffix not in {".pyc", ".pyo"}
+    )
     if not checks:
         raise ValueError("Missing Kubernetes checks")
     return package["Version"], [
@@ -110,7 +116,8 @@ def environment(code):
         meta = path.stat()
         return _binary_digest(path, meta.st_size, meta.st_mtime_ns)
 
-    return fingerprint([code, db, sys.version, [digest(p) for p in paths]])
+    relative_names = [p.relative_to(distribution[0].parent.parent).as_posix() for p in distribution]
+    return fingerprint([code, db, sys.version, relative_names, [digest(p) for p in paths]])
 
 
 def current(code, evidence):

@@ -552,7 +552,8 @@ def test_malformed_status_types():
         gates.trivy_findings({"SchemaVersion": 2.0}, set())
 
 
-def test_checkov_rule_inputs_change_evidence(monkeypatch, tmp_path):
+@pytest.mark.parametrize("filename", ["rule.py", "graph.json", "graph.yaml", "graph.yml"])
+def test_checkov_rule_inputs_change_evidence(monkeypatch, tmp_path, filename):
     mock = tmp_path / "iac" / "Scripts" / "python.exe"
     mock.parent.mkdir(parents=True)
     mock.write_text("python")
@@ -565,7 +566,7 @@ def test_checkov_rule_inputs_change_evidence(monkeypatch, tmp_path):
     checks.mkdir(parents=True)
     for name in ["version.py", "main.py"]:
         (checks.parent / name).write_text("identity")
-    check = checks / "rule.py"
+    check = checks / filename
     check.write_text("original")
     (tmp_path / "db").mkdir()
     (tmp_path / "db" / "trivy.db").write_text("fixture")
@@ -576,3 +577,14 @@ def test_checkov_rule_inputs_change_evidence(monkeypatch, tmp_path):
     assert gates.current("candidate", evidence)
     check.write_text("changed rule")
     assert not gates.current("candidate", evidence)
+
+
+def test_persisted_step_names_match_dispatch():
+    from typing import get_args
+
+    from factory.budget import STEPS
+    from factory.flow import Step
+
+    assert set(get_args(Step)) == set(STEPS)
+    assert all(callable(getattr(Factory, step, None)) for step in STEPS)
+    assert set(STEPS.values()) == set(agents.ROLES)
