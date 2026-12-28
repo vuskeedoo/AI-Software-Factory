@@ -4,11 +4,13 @@ import argparse
 import json
 import os
 import shutil
+import socket
+import sys
 from pathlib import Path
 
 import httpx
 
-from .agents import DEFAULT_REQUEST, Request
+from .agents import DEFAULT_REQUEST, MODELS, MODES, Request
 from .gates import tool
 from .store import Conflict, Limits, Store
 
@@ -18,24 +20,30 @@ def parser():
     c = p.add_subparsers(dest="command", required=True)
     for name in ("init", "doctor", "login"):
         c.add_parser(name)
-    c.add_parser("start").add_argument("--port", type=int, default=8765)
-    for name in ("investigate", "specify", "plan", "build", "maintain", "review", "end-to-end"):
+    start = c.add_parser("start")
+    start.add_argument("--port", type=int, default=8765)
+    start.add_argument("--login", action="store_true")
+    for name in MODES:
         task = c.add_parser(name)
         task.add_argument("request", nargs="?", default=DEFAULT_REQUEST)
         task.add_argument("--project", default="documents")
-        task.add_argument(
-            "--model", choices=("fixture", "qwen3:4b", "qwen3:8b"), default="qwen3:4b"
-        )
+        task.add_argument("--model", choices=MODELS, default="qwen3:4b")
     for name in ("status", "work", "approve", "remember", "release"):
         task = c.add_parser(name)
         task.add_argument("id", nargs="?" if name == "status" else None)
         if name in ("approve", "remember"):
             task.add_argument("revision")
+    revise = c.add_parser("revise")
+    revise.add_argument("id")
+    revise.add_argument("revision")
+    revise.add_argument("answer")
     m = c.add_parser("memory")
     m.add_argument("--project", default="documents")
     m.add_argument("--retire")
     cfg = c.add_parser("configure")
     cfg.add_argument("--version", type=int)
+    cfg.add_argument("--scope", default="")
+    cfg.add_argument("--reason", default="Local operator change")
     cfg.add_argument("--set", action="append", default=[], metavar="FIELD=VALUE")
     cfg.add_argument("--apply", type=int, metavar="CURRENT_VERSION")
     c.add_parser("grafana").add_argument("--output", default=".local/grafana")
@@ -52,7 +60,7 @@ def doctor():
     try:
         with httpx.Client(trust_env=False, timeout=3) as client:
             tags = client.get("http://127.0.0.1:11434/api/tags").json()["models"]
-        models = [m["name"] for m in tags if m["name"] in {"qwen3:4b", "qwen3:8b"}]
+        models = [m["name"] for m in tags if m["name"] in MODELS and m["name"] != "fixture"]
     except (httpx.HTTPError, KeyError, ValueError):
         models = []
     return {
@@ -78,10 +86,28 @@ def run(args, store):
 
         from .api import app_for
 
-        print("Use 'factory login' in another terminal to issue an operator code.", flush=True)
-        uvicorn.run(
-            app_for(store), host="127.0.0.1", port=args.port, proxy_headers=False, access_log=False
-        )
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", args.port))
+            if args.login:
+                if not sys.stdout.isatty():
+                    raise Conflict("Use a private interactive terminal for the operator code")
+                print(
+                    "One-time code (15 minutes)",
+                    store.invite("operator", 8, operator=True)["code"],
+                    flush=True,
+                )
+            else:
+                print(
+                    "Use 'factory login' in another terminal to issue an operator code.", flush=True
+                )
+            config = uvicorn.Config(
+                app_for(store),
+                host="127.0.0.1",
+                port=args.port,
+                proxy_headers=False,
+                access_log=False,
+            )
+            uvicorn.Server(config).run(sockets=[listener])
         return
     if name == "login":
         return store.invite("operator", 8, operator=True)
@@ -96,15 +122,17 @@ def run(args, store):
             store.retire(args.retire)
         return store.recall(args.project)
     if name == "configure":
-        data = store.config(args.version)
+        data = store.config(args.version, args.scope)
         raw = data["limits"]
         for item in args.set:
             k, v = item.split("=", 1)
             raw[k] = int(v)
         limits = Limits(**raw)
         if args.apply is not None:
-            return store.configure(args.apply, limits)
-        return {"preview": True, "current_version": store.config()["version"], **data}
+            return store.configure(args.apply, limits, args.scope, args.reason)
+        return store.configure(
+            store.config()["version"], limits, args.scope, args.reason, preview=True
+        )
     if name == "grafana":
         from .observability import export
 
@@ -114,6 +142,7 @@ def run(args, store):
             {
                 **store.get(args.id),
                 "events": store.history(args.id),
+                "allowance": store.allowance(store.get(args.id)),
                 "tokens": store.tokens(args.id),
             }
             if args.id
@@ -126,6 +155,8 @@ def run(args, store):
     from .flow import Factory
 
     factory = Factory(store)
+    if name == "revise":
+        return factory.work(factory.revise(args.id, args.revision, args.answer)["id"])
     if name == "approve":
         return factory.approve(args.id, args.revision)
     if name == "work":

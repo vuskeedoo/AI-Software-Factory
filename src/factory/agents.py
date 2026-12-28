@@ -2,7 +2,7 @@
 
 import json
 import time
-from typing import Literal
+from typing import Literal, get_args
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,14 +15,18 @@ BOUNDARY = (
 )
 
 
+Model = Literal["qwen3:4b", "qwen3:8b", "fixture"]
+Mode = Literal["investigate", "specify", "plan", "build", "review", "maintain", "end-to-end"]
+MODELS = get_args(Model)
+MODES = get_args(Mode)
+
+
 class Request(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     project: str = Field(default="documents", pattern=r"^[a-z][a-z0-9-]{0,39}$")
     request: str = Field(default=DEFAULT_REQUEST, min_length=4, max_length=1200)
-    model: Literal["qwen3:4b", "qwen3:8b", "fixture"] = "qwen3:4b"
-    mode: Literal["investigate", "specify", "plan", "build", "review", "maintain", "end-to-end"] = (
-        "build"
-    )
+    model: Model = "qwen3:4b"
+    mode: Mode = "build"
 
 
 class Answer(BaseModel):
@@ -104,7 +108,7 @@ def invoke(store, run, role, context):
     if run["model"] == "fixture":
         answer = fixture(role, context)
     else:
-        uid = store.reserve(run, 4096)
+        uid = store.reserve(run, 4096, role)
         usage = None
         try:
             with httpx.Client(trust_env=False, timeout=150, follow_redirects=False) as client:

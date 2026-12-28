@@ -1,5 +1,7 @@
 """Loopback-only console, with separately scoped synthetic playback."""
 
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -8,9 +10,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .agents import MODELS
 from .agents import Request as Work
 from .flow import Factory
-from .store import Conflict, Limits, Store
+from .store import WORKABLE, Conflict, Limits, Store, actor
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "factory_session"
@@ -23,6 +26,7 @@ class Login(BaseModel):
 
 class Invite(BaseModel):
     name: str = Field(min_length=1, max_length=64)
+    expires: int | None = None
     hours: int = Field(default=24, ge=1, le=168)
 
 
@@ -30,13 +34,19 @@ class Approval(BaseModel):
     revision: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class Clarification(Approval):
+    answer: str = Field(min_length=1, max_length=1200)
+
+
 class Change(BaseModel):
     version: int
     limits: Limits
+    scope: str = ""
+    reason: str = Field(min_length=1, max_length=160)
 
 
 def principal(request: Request):
-    person = request.app.state.store.principal(request.cookies.get(COOKIE, ""))
+    person = request.state.person
     if person is None:
         raise HTTPException(401, "Sign in to continue")
     return person
@@ -52,7 +62,25 @@ def operator(person=signed_in):
 
 
 def app_for(store: Store):
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    async def serve_waiting():
+        while True:
+            await asyncio.sleep(2)
+            rid = await asyncio.to_thread(store.waiting)
+            if rid:
+                with suppress(Conflict):
+                    await asyncio.to_thread(factory.work, rid)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        task = asyncio.create_task(serve_waiting())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store = store
     factory = Factory(store)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -60,12 +88,20 @@ def app_for(store: Store):
 
     @app.middleware("http")
     async def fence(request, call_next):
+        request.state.person = store.principal(request.cookies.get(COOKIE, ""))
+        person = request.state.person
+        actor.set(person["id"] if person else "anonymous")
         if request.method not in {"GET", "HEAD"} and request.headers.get("x-factory") != "local":
+            store.denied("missing request header", 403)
             return JSONResponse({"detail": "Missing request header"}, 403)
         origin = request.headers.get("origin")
         if origin and origin != str(request.base_url).rstrip("/"):
+            store.denied("cross-origin", 403)
             return JSONResponse({"detail": "Cross-origin request denied"}, 403)
         result = await call_next(request)
+        if result.status_code in (401, 403, 404, 409) and request.url.path.startswith("/api/"):
+            route = getattr(request.scope.get("route"), "name", "unknown")
+            store.denied(route, result.status_code)
         result.headers.update(
             {
                 "Cache-Control": "no-store",
@@ -122,6 +158,10 @@ def app_for(store: Store):
 
     guard = [Depends(operator)]
 
+    @app.get("/api/catalog", dependencies=guard)
+    def catalog():
+        return {"models": MODELS}
+
     @app.get("/api/runs", dependencies=guard)
     def recent():
         return store.recent()
@@ -132,11 +172,22 @@ def app_for(store: Store):
 
     @app.get("/api/runs/{rid}", dependencies=guard)
     def detail(rid: str):
-        return {**store.get(rid), "history": store.history(rid), "tokens": store.tokens(rid)}
+        run = store.get(rid)
+        return {
+            **run,
+            "history": store.history(rid),
+            "tokens": store.tokens(rid),
+            "allowance": store.allowance(run),
+            "resumable": run["phase"] in WORKABLE,
+        }
 
     @app.post("/api/runs/{rid}/work", dependencies=guard)
     def advance(rid: str):
         return factory.work(rid)
+
+    @app.post("/api/runs/{rid}/revise", dependencies=guard)
+    def revise(rid: str, body: Clarification):
+        return factory.revise(rid, body.revision, body.answer)
 
     @app.post("/api/runs/{rid}/approve", dependencies=guard)
     def approve(rid: str, body: Approval):
@@ -156,12 +207,16 @@ def app_for(store: Store):
         return {"retired": uid}
 
     @app.get("/api/limits", dependencies=guard)
-    def limits(version: int | None = None):
-        return store.config(version)
+    def limits(version: int | None = None, scope: str = ""):
+        return store.config(version, scope)
+
+    @app.post("/api/limits/preview", dependencies=guard)
+    def preview(data: Change):
+        return store.configure(data.version, data.limits, data.scope, data.reason, preview=True)
 
     @app.post("/api/limits", dependencies=guard)
     def configure(data: Change):
-        return store.configure(data.version, data.limits)
+        return store.configure(data.version, data.limits, data.scope, data.reason)
 
     @app.get("/api/guests", dependencies=guard)
     def visitors():
@@ -169,7 +224,7 @@ def app_for(store: Store):
 
     @app.post("/api/guests", dependencies=guard)
     def invite(data: Invite):
-        return store.invite(data.name, data.hours)
+        return store.invite(data.name, data.hours, expires=data.expires)
 
     @app.post("/api/guests/{uid}/revoke", dependencies=guard)
     def revoke(uid: str):

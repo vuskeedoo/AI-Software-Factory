@@ -12,6 +12,7 @@ os.environ["LANGCHAIN_TRACING_V2"] = "false"
 from langgraph.graph import END, START, StateGraph
 
 from . import agents, gates, sandbox, workspace
+from .budget import Busy
 from .store import Conflict, new_id
 
 
@@ -27,13 +28,14 @@ class Factory:
     def __init__(self, store):
         self.store = store
 
-    def submit(self, request: agents.Request):
+    def submit(self, request: agents.Request, *, previous=None):
         run = {
             **request.model_dump(),
             "id": new_id(),
             "phase": "queued",
             "next": "intake",
             "roles": [],
+            "target": "local",
             "documents": {},
             "approvals": {},
             "boundary": agents.BOUNDARY,
@@ -41,8 +43,23 @@ class Factory:
             "active_ms": 0,
             "memory": [],
         }
-        self.store.create(run)
+        self.store.create(run, previous)
         return run
+
+    def revise(self, rid, revision, answer):
+        current = self.store.get(rid)
+        if not answer.strip():
+            raise Conflict("Describe the clarification first")
+        revised = current["request"] + "\n\nOwner clarification\n" + answer.strip()
+        if len(revised) > 1200:
+            raise Conflict("Keep the request and clarifications within 1,200 characters")
+        request = agents.Request(
+            project=current["project"],
+            model=current["model"],
+            mode=current["mode"],
+            request=revised,
+        )
+        return self.submit(request, previous=(rid, revision))
 
     def approve(self, rid, revision):
         run = self.store.get(rid)
@@ -61,15 +78,10 @@ class Factory:
         return self.store.approve(rid, revision)
 
     def _check(self, run):
-        if run["memory"]:
-            active = {rule["id"] for rule in self.store.recall(run["project"])}
-            if not all(rule["id"] in active for rule in run["memory"]):
-                raise Conflict("A source was retired or expired. Replan with fresh context.")
-        if run["documents"]:
-            workspace.check_files(self.store, run)
-        for phase, digest in run["approvals"].items():
-            if workspace.revision(run, phase) != digest:
-                raise Conflict("Stale work item")
+        with self.store.tx() as sql:
+            self.store.validate(sql, run)
+        if run["target"] != "local":
+            raise Conflict("Only the local target is supported")
         if run["next"] == "plan" and "spec" not in run["approvals"]:
             raise Conflict("Missing specification approval")
         if run["next"] not in ("intake", "plan", None) and set(run["approvals"]) != {
@@ -91,6 +103,7 @@ class Factory:
             "orchestrator",
             {
                 "request": run["request"],
+                "existing_service": "Tenant-scoped manual CSV with up to 10,000 rows containing id and status. The existing selector is missing tenant verification.",
                 "prior_project_rules": [r["rule"] for r in run["memory"][:3]],
             },
         )
@@ -119,10 +132,16 @@ class Factory:
         )
         docs["spec"] = (
             f"# Specification\n\n{quote(result.summary)}\n\n{scope}\n\n"
-            f"## Required boundary\n\n{run['boundary']}\n\n## Acceptance\n\n"
+            f"## Required boundary\n\n{run['boundary']}\n\n"
+            "## Confirm before building\n\nWho can request and download the data? Which fields, "
+            "volume and lifetime are acceptable? Can this run locally without external services? "
+            "Who owns rollback and maintenance? Approval accepts only the synthetic defaults below.\n\n"
+            "## Acceptance\n\n"
             "1. Only job ID and status. Hide every other tenant's jobs.\n"
             "2. Deny revoked access. Retry without duplicate publication.\n"
             "3. Expire after 15 minutes. Never publish a partial file over 10,000 rows.\n\n"
+            "## Data flow and risk\n\nAuthorized request → private tenant job → temporary CSV. "
+            "Recheck membership on status and download. A stale grant risks cross-tenant disclosure.\n\n"
             "## Recovery\n\nDisable downloads and restore the previous revision on a boundary failure.\n\n"
             f"## Approved project sources\n\n{sources}\n\n## Question\n\n{quote(result.question)}\n"
         )
@@ -143,12 +162,28 @@ class Factory:
         context = {"requirement": run["boundary"], "last_failure": run.get("failure", "")}
         response = agents.invoke(self.store, run, "engineer", context)
         code = sandbox.selector(response.filters)
-        if code == run.get("code"):
+        if code == run.get("failed_code"):
             raise Conflict("Identical failed proposal. Human review required.")
-        run["code"] = code
+        run["proposal"] = code
+        return "commit"
+
+    def commit(self, run):
         run["git"] = workspace.feature(self.store, run)
-        run.pop("proof", None)
-        return "platform" if "scans" not in run else "scan"
+        run["code"] = run.pop("proposal")
+        self.invalidate(run)
+        return "platform" if "failure" not in run else "scan"
+
+    @staticmethod
+    def invalidate(run):
+        for name in ("scans", "proof", "negative", "policy"):
+            run.pop(name, None)
+
+    def evidence(self, run):
+        workspace.check_candidate(self.store, run)
+        if not gates.current(run["code"], run.get("scans", {})):
+            self.invalidate(run)
+            run["next"] = "scan"
+            raise Conflict("Verification inputs changed or expired. Resume to scan again.")
 
     def platform(self, run):
         agents.invoke(
@@ -157,23 +192,36 @@ class Factory:
         return "scan"
 
     def scan(self, run):
-        workspace.check_candidate(self.store, run, require_scan=False)
+        workspace.check_candidate(self.store, run)
+        self.invalidate(run)
         run["scans"] = gates.scan(run["code"])
+        if not gates.current(run["code"], run["scans"]):
+            raise Conflict(
+                "Checkov or Trivy blocked verification. Review the evidence and database."
+            )
         return "qa"
 
     def qa(self, run):
-        if "negative" not in run:
-            agents.invoke(self.store, run, "qa", {"requirement": run["boundary"]})
-            run["negative"] = sandbox.verify(sandbox.selector(["complete"]))
+        agents.invoke(self.store, run, "qa", {"requirement": run["boundary"]})
+        return "negative"
+
+    def negative(self, run):
+        run["negative"] = sandbox.verify(sandbox.selector(["complete"]))
         if run["negative"]["passed"]:
             raise Conflict("The independent test missed the seeded defect")
+        return "verify"
+
+    def verify(self, run):
+        if run["negative"]["passed"] is not False:
+            raise Conflict("Missing negative control")
         run["proof"] = sandbox.verify(run["code"])
         if not run["proof"]["passed"]:
             return self.repair(run)
         return "review"
 
     def repair(self, run):
-        if run["repairs"] >= self.store.config()["limits"]["repairs"]:
+        run["failed_code"] = run["code"]
+        if run["repairs"] >= self.store.allowance(run, "engineer")["limits"]["repairs"]:
             raise Conflict("Repair limit reached")
         run["failure"] = (
             "Candidate failed independent verification. Check tenant AND complete status."
@@ -189,13 +237,17 @@ class Factory:
             {
                 "requirement": run["boundary"],
                 "selector": run["code"],
+                "approved_scope": run["boundary"],
+                "changed_files": list(workspace.documents(run)) + ["selector.py"],
+                "negative_control_blocked": not run["negative"]["passed"],
+                "security": {"checkov": run["scans"]["checkov"], "trivy": run["scans"]["trivy"]},
                 "passed": run["proof"]["passed"],
             },
         )
         if not reviewer.acceptable:
             return self.repair(run)
         self._check(run)
-        workspace.check_candidate(self.store, run)
+        self.evidence(run)
         decision = {
             "action": "prepare_review",
             "target": "local",
@@ -209,11 +261,14 @@ class Factory:
         if not run["policy"]:
             run["next"] = "scan"
             raise Conflict("Local review blocked. Inspect scanners, database freshness and OPA.")
+        self.evidence(run)
         run["phase"] = "fixture_verified" if run["model"] == "fixture" else "review_ready"
         return None
 
     def work(self, rid):
         run, lease = self.store.claim(rid)
+        if not lease:
+            return run
         run.pop("error", None)
         start = time.monotonic()
         previous = run["active_ms"]
@@ -224,22 +279,41 @@ class Factory:
         def route(state):
             return state["run"]["next"] or END
 
+        roles = {
+            "intake": "orchestrator",
+            "plan": "architect",
+            "engineer": "engineer",
+            "commit": "engineer",
+            "platform": "platform",
+            "scan": "platform",
+            "qa": "qa",
+            "negative": "qa",
+            "verify": "qa",
+            "review": "reviewer",
+        }
+
         def wrap(name):
             def execute(state):
                 live = state["run"]
                 self._check(live)
                 tick()
-                if run["active_ms"] >= self.store.config()["limits"]["seconds"] * 1000:
-                    raise Conflict("Active time budget reached")
-                live["next"] = getattr(self, name)(live)
+                if name in {"qa", "negative", "verify", "review"}:
+                    self.evidence(live)
+                self.store.enforce(live, roles[name])
+                following = getattr(self, name)(live)
                 tick()
-                self.store.checkpoint(live, lease, name, finished=live["next"] is None)
+                # Persist the next safe entry point, including operations already committed to Git.
+                if following is not None:
+                    live["next"] = following
+                self.store.enforce(live, roles[name])
+                live["next"] = following
+                self.store.checkpoint(live, lease, name, finished=following is None)
                 return {"run": live}
 
             return execute
 
         graph = StateGraph(State)
-        for name in ("intake", "plan", "engineer", "platform", "scan", "qa", "review"):
+        for name in roles:
             graph.add_node(name, wrap(name))
             graph.add_conditional_edges(name, route)
         graph.add_conditional_edges(START, route)
@@ -247,11 +321,13 @@ class Factory:
             graph.compile().invoke({"run": run}, config={"recursion_limit": 40})
         except (OSError, ValueError, RuntimeError, Conflict, subprocess.SubprocessError) as error:
             tick()
-            run["phase"] = "paused"
+            run["phase"] = "waiting" if isinstance(error, Busy) else "paused"
+            if run.get("policy"):
+                run.pop("policy")
             run["error"] = (
                 str(error)
                 if isinstance(error, Conflict)
                 else f"Blocked at {run['next']} ({type(error).__name__})"
             )
-            self.store.checkpoint(run, lease, "paused", finished=True)
+            self.store.checkpoint(run, lease, run["phase"], finished=True)
         return run

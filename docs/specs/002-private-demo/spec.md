@@ -1,6 +1,6 @@
 # 002 · Private demo access and budget controls
 
-**Agreed design** · [Request](intent.md) · Implementation pending
+**Agreed design** · [Request](intent.md) · [Local implementation and limits](../../local-factory.md)
 
 The time limits below are configurable defaults. This document contains no working credentials.
 

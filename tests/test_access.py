@@ -97,3 +97,25 @@ def test_owner_workflow_and_export(pair, tmp_path):
         assert json.loads(payload)["panels"][0]["targets"][0]["csvContent"]
     client.post("/api/logout", json={})
     assert client.get(path).status_code == 401
+
+
+def test_audit_has_attribution_without_secrets(pair):
+    store, client = pair
+    operator = store.invite("owner", operator=True)
+    sign(client, operator)
+    rid = client.post("/api/runs", json={"model": "fixture"}).json()["id"]
+    path = f"/api/runs/{rid}"
+    revision = client.post(path + "/work", json={}).json()["revision"]
+    client.post(path + "/approve", json={"revision": revision})
+    assert store.history(rid)[-1]["actor"] == operator["id"]
+    import time
+
+    end = int(time.time()) + 3595
+    visitor = client.post("/api/guests", json={"name": "guest", "hours": 1, "expires": end}).json()
+    assert visitor["expires"] == end
+    assert sign(client, visitor).status_code == 200
+    assert client.post(path + "/approve", json={"revision": revision}).status_code == 403
+    events = store.history("operator")
+    assert events[-2]["kind"] == "redeemed" and events[-2]["detail"] == visitor["id"]
+    assert events[-1]["actor"] == visitor["id"] and "403 approve" in events[-1]["detail"]
+    assert visitor["code"] not in str(events) and operator["code"] not in str(events)

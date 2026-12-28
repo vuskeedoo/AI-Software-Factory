@@ -1,6 +1,6 @@
 # Local workflow execution
 
-The simplest check runs directly with Python from the repository root.
+The repository safeguards can run directly with Python from the repository root. Run the application suite with `python -m pytest -q tests` in the [prepared environment](../README.md). The manual workflow runs both suites and Ruff.
 
 ```sh
 python -I -B -m unittest discover -s checks -v
@@ -10,7 +10,7 @@ To check the [workflow](../.github/workflows/verify.yml) itself on Windows, use 
 
 ```powershell
 actionlint .github/workflows/verify.yml
-act workflow_dispatch -W .github/workflows/verify.yml -P windows-latest=-self-hosted --no-cache-server --action-offline-mode --env-file .local/no-env --secret-file .local/no-secrets --var-file .local/no-vars
+act workflow_dispatch -W .github/workflows/verify.yml -P windows-latest=-self-hosted --no-cache-server --action-offline-mode --env-file .local/no-env --secret-file .local/no-secrets --var-file .local/no-vars --env "FACTORY_VENV=$((Resolve-Path .venv).Path)"
 ```
 
 This maps the Windows job to [act's host mode](https://nektosact.com/usage/runners.html). It runs the working tree on your computer without registering a runner with GitHub. A Docker connection warning is possible in this mode. Check for the test results and `Job succeeded`.

@@ -44,9 +44,13 @@ def _stage_runtime(folder: Path):
     for path in (root / "python.exe", root / f"{name}.dll", *root.glob("vcruntime140*.dll")):
         shutil.copyfile(path, folder / path.name)
     for path in (root / "DLLs").glob("*"):
-        if path.name in {"_ctypes.pyd", "_decimal.pyd", "unicodedata.pyd"} or path.name.startswith(
-            "libffi"
-        ):
+        if path.name in {
+            "_ctypes.pyd",
+            "_decimal.pyd",
+            "_sqlite3.pyd",
+            "sqlite3.dll",
+            "unicodedata.pyd",
+        } or path.name.startswith("libffi"):
             shutil.copyfile(path, folder / path.name)
     library = root / "Lib"
     with zipfile.ZipFile(folder / f"{name}.zip", "w") as archive:
@@ -99,7 +103,9 @@ def verify(code: str) -> dict:
         payload, output = root / "input", root / "output"
         payload.mkdir()
         output.mkdir()
-        (root / "host-only.txt").write_text("probe", encoding="ascii")
+        marker = root / "host-only.txt"
+        marker.write_text("probe", encoding="ascii")
+        (payload / "host-marker.path").write_text(str(marker), encoding="utf8")
         _stage_runtime(payload)
         for filename in ("export_service.py", "verify_export.py", "probe.py"):
             shutil.copyfile(ASSETS / filename, payload / filename)

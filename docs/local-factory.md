@@ -6,8 +6,8 @@ Follow [Quick start](../README.md) from a trusted checkout. Run the examples bel
 
 1. Start the loopback console with `factory start` and issue `factory login` in a second terminal. The one-time code expires after 15 minutes. Sign out when finished. Stop the foreground server with Ctrl+C.
 2. Choose **New request**. Use the default tenant export. Local Ollama must already serve `qwen3:4b` or `qwen3:8b`. Select **fixture** to use scripted agent responses, labeled separately. A model failure pauses the run.
-3. Inspect the request, clarification and proposed defaults. Start a revised request if the defaults are wrong. Approve the exact spec to draft a plan. Inspect the plan. Its approval authorizes the isolated sample only. The software agent chooses a bounded filter expression. The platform and QA agents provide independent assessments. Mandatory tests live outside the editable workspace.
-4. The local Git repo for the run starts with a seeded tenant error. The factory verifies that the protected guest test fails on the seed and passes on the new selector. Checkov examines the example Kubernetes manifest. Trivy examines the staged files for secrets and supported packages. OPA evaluates the local review decision. No deployment or real PR is created.
+3. Inspect the request, clarification and proposed defaults. Select **Answer a question or revise scope** to record a clarification. This supersedes the draft and requires fresh approvals. The CLI equivalent is `factory revise <run-id> <revision> "Only manual downloads for the requester"`. Approve the exact spec to draft a plan. Inspect the plan. Its approval authorizes the isolated sample only. The software agent chooses a bounded filter expression. The platform and QA agents provide independent assessments. Mandatory tests live outside the editable workspace.
+4. The local Git repo for the run starts with a seeded tenant error. The factory verifies that the protected guest test fails on the seed and passes on the new selector. Checkov examines the example Kubernetes manifest. Trivy examines the staged service, selector and manifest for secrets and inventories the factory dependency lock. A missing package invalidates its report. OPA evaluates the local review decision. No deployment or real PR is created.
 5. Select **Record approved rule** to promote the approved tenant rule. Submit a scheduled export request in the same project. Check the cited source. The second request requires fresh decisions and cannot implement scheduling. A different project receives no prior rule.
 
 ## CLI equivalent
@@ -24,7 +24,7 @@ factory work <run-id>
 factory memory --project documents
 ```
 
-Use the revision printed at each decision. Each `work` resumes the next durable step. The process saves state between agent calls. After an abrupt stop, a lease may take ten minutes to expire. Resuming can rerun an interrupted check. No external deployment is supported. Review the generated work item and Git history in `$FACTORY_HOME/runs/<run-id>`. A CLI pause exits with code 2.
+Use the revision printed at each decision. Each `work` resumes the next durable step. The process saves state between agent calls. Excess work enters a durable waiting state. The console polls for capacity every two seconds. With only the CLI open, resume the waiting ID with `factory work <run-id>`. After an abrupt stop, a lease may take ten minutes to expire. Resuming can rerun an interrupted check. No external deployment is supported. Review the generated work item and Git history in `$FACTORY_HOME/runs/<run-id>`. A CLI pause exits with code 2.
 
 ## Prepare the isolated build
 
@@ -45,9 +45,13 @@ factory doctor
 
 `factory guest invite Alex --hours 2` creates one replay invitation. Use `factory guest list` and `factory guest revoke <id>`. Guests get the synthetic story only. Every API request checks the session. No email or invitation is sent automatically. See [security boundaries](../SECURITY.md).
 
-Use `factory configure --set workers=1` to preview a change. Append `--apply <current-version>` to commit it. Use `--version <prior-version>` with the current apply version to restore an earlier profile. Project usage resets at midnight UTC. Reserve 4,096 tokens before each inference, reconcile the reported usage on success and retain the reservation on uncertain completion. A fixed single local inference slot limits GPU contention. External spending is disabled.
+Use `factory configure --set workers=1` to preview a change. The default scope covers all local projects. Narrow it with `--scope documents`, `--scope documents/build` or `--scope documents/build/qa`. Child profiles inherit the stricter ceilings. These limits apply to cumulative run or project usage at the named step. Use `--reason "Reduce workstation load"` to record the change. Append `--apply <current-version>` to commit it. Use `--version <prior-version>` with the current apply version to restore an earlier profile. Project usage resets at midnight UTC. Reserve 4,096 tokens before each inference, reconcile the reported usage on success and retain the reservation on uncertain completion. A single local inference slot limits GPU contention. An uncertain timeout retains the slot until the four-minute lease expires. External spending is disabled.
 
 `factory grafana` exports three sanitized snapshots under `.local/grafana`. Configure a private Grafana instance's provisioning directory to use the generated `provisioning` folder on that same machine. It uses the bundled TestData CSV data source. Regenerate to capture new activity. Do not publish the dashboards. Interactive controls use the companion console. A native Grafana application and continuous telemetry remain future work.
+
+## Restore drill
+
+After tool preparation, run `python -I -B scripts/qualify_local.py` from the project root in the activated environment. The script approves **only its own disposable synthetic example**, uses live local inference and the isolated checks, and restores a quiescent SQLite backup and Git directory to a fresh location. The guest worker exits after saving its result, before acknowledging the job. Two redeliveries must leave exactly one result. The restored factory verifies its Git revision, usage, history and scoped memory, then requests scheduling without inheriting approval. The temporary store is removed when the drill exits. This exercise needs no AWS credentials and does not measure cloud recovery time.
 
 ## Evidence and limitations
 

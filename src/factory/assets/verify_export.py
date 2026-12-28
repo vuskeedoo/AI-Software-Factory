@@ -1,6 +1,8 @@
 """Trusted acceptance harness. Run only inside a disposable sandbox."""
 
 import json
+import os
+import sys
 import time
 import tracemalloc
 from pathlib import Path
@@ -12,8 +14,8 @@ from selector import select
 def expect(kind, fn, *args):
     try:
         fn(*args)
-    except kind:
-        return
+    except kind as error:
+        return error.args
     raise AssertionError("expected failure")
 
 
@@ -28,33 +30,45 @@ def check():
         ],
         lambda: now[0],
         select,
+        r"C:\factory-worker.db",
     )
     service.allowed.update({a, b})
     job = service.request(a, "key")
+    if sys.argv[-1] == "interrupt":
+        assert service.status(a, job) == "queued"
+        service.publish(job)
+        os._exit(17)  # committed, but the worker never acknowledges delivery
+    assert service.status(a, job) == "ready"
     service.publish(job)
+    service.publish(job)
+    assert service.db.execute("SELECT count(*), count(content) FROM jobs").fetchone() == (1, 1)
+    assert list(
+        service.db.execute("SELECT retry FROM attempts WHERE job=? ORDER BY rowid", (job,))
+    ) == [(0,), (1,), (1,)]
     assert service.download(a, job).splitlines() == ["id,status", "A-001,complete"]
-    expect(KeyError, service.download, b, job)
-    expect(KeyError, service.download, b, (b, "missing"))
-    service.allowed.remove(a)
-    expect(PermissionError, service.download, a, job)
-    service.allowed.add(a)
+    for read in (service.status, service.download):
+        assert expect(KeyError, read, b, job) == expect(KeyError, read, b, -1)
+        service.allowed.remove(a)
+        expect(PermissionError, read, a, job)
+        service.allowed.add(a)
     assert job == service.request(a, "key")
     expect(ValueError, service.request, a, "key", "different")
-    service.publish(job)
-    service.publish(job)
-    assert len(service.files) == 1 and len(service.attempts) == 3
     now[0] = 900
     expect(KeyError, service.download, a, job)
     service.cleanup()
-    assert not service.files
+    service.publish(service.request(a, "key"))
+    expect(KeyError, service.status, a, job)
+    expect(KeyError, service.download, a, job)
+    assert service.db.execute("SELECT count(content) FROM jobs").fetchone() == (0,)
     service.rows = [{"id": str(i), "tenant": "A", "status": "complete"} for i in range(10000)]
     batch = service.request(a, "big")
     service.publish(batch)
     assert len(service.download(a, batch).splitlines()) == 10001
     service.rows.append(service.rows[-1])
     overflow = service.request(a, "overflow")
-    expect(ValueError, service.publish, overflow)
-    assert overflow not in service.files
+    assert expect(ValueError, service.publish, overflow) == ("10,000 row limit",)
+    expect(KeyError, service.download, a, overflow)
+    service.db.close()
 
 
 if __name__ == "__main__":

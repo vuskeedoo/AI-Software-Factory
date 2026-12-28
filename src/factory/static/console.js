@@ -113,7 +113,7 @@ async function newRun(){
   const [requestBox,request]=field("What do you want to build?",
     "Export only completed document jobs for the signed-in tenant as CSV.","textarea");
   const model=el("select");
-  for(const name of ["qwen3:4b","qwen3:8b","fixture"]) model.append(el("option",name));
+  for(const name of (await api("catalog")).models) model.append(el("option",name));
   const label=el("label","Local model · fixture uses scripted responses");
   label.append(model);
   const start=button("Draft specification",async()=>{
@@ -143,18 +143,31 @@ async function detail(id){
   page.replaceChildren(box("row",heading(r.project),button("All runs",operations,"secondary")),
     hint(r.request),box("row",badge(state.replaceAll("_"," "),state==="paused"),el("code",r.model+"  /  "+id)),
     box("stats",stat("Agent calls",r.roles.length),stat("Tokens",r.tokens),stat("Repairs",r.repairs)));
-  if(r.error)page.append(box("card",title("Run paused"),hint(r.error)));
+  if(r.error)page.append(box("card",title(state==="waiting"?"Waiting for capacity":"Run paused"),hint(r.error)));
+  page.append(details("Remaining allowance",JSON.stringify(r.allowance.remaining,null,2)));
   const docs=box("card",title("Work item"));
   for(const [name,body] of Object.entries(r.documents))docs.append(details(name+".md",body,name===state));
   if (r.revision) docs.append(details("Decision revision",r.revision));
-  if (state==="spec" || (state==="plan" && r.compatible && ["build","end-to-end"].includes(r.mode))){
+  if ((state==="spec" && r.mode!=="specify") || (state==="plan" && r.compatible && ["build","end-to-end"].includes(r.mode))){
     docs.append(hint("Approval applies to this local "+state+" revision. Changes require a new decision."),
       button(state==="spec"?"Approve spec and plan next":"Approve plan and build locally",async()=>{
         await api(path+"/approve",{revision:r.revision});
         await work(id);
       }));
   }
-  if(["queued","planning","building","paused"].includes(state)) docs.append(button("Resume run",()=>work(id)));
+  if (state==="spec" || state==="plan"){
+    const [label,answer]=field("Clarify your request","","textarea");
+    const revision=el("details");
+    revision.append(el("summary","Answer a question or revise scope"),hint(r.question),label,
+      hint("A new draft replaces this one. You will review the specification again."),
+      button("Create revised draft",async()=>{
+        const row=await api(path+"/revise",{revision:r.revision,answer:answer.value});
+        await work(row.id);
+      },"secondary"));
+    docs.append(revision);
+  }
+  if(r.replacement)docs.append(button("View replacement draft",()=>detail(r.replacement),"secondary"));
+  if(r.resumable) docs.append(button("Resume run",()=>work(id)));
   if(state==="plan"&&!r.compatible)docs.append(hint("Outside the export sample. This request stops at planning."));
   page.append(docs);
   if (r.git)page.append(box("card",title("Review evidence"),details("Local change",r.git.patch,true),
@@ -163,7 +176,7 @@ async function detail(id){
   for(const item of r.roles) roles.append(details(item.role+" · "+item.ms+" ms",item.summary));
   page.append(roles);
   const memory=box("card",title("Project memory"),hint(r.boundary));
-  if (r.approvals.spec) memory.append(button("Record approved rule",async()=>{
+  if (r.approvals.spec && state!=="superseded") memory.append(button("Record approved rule",async()=>{
     await api(path+"/remember",{revision:r.approvals.spec});
     await detail(id);
   },"secondary"));
@@ -173,8 +186,11 @@ async function detail(id){
     button("Retire",async()=>{await api("retire/"+rule.id,{}); await detail(id);},"secondary")));
   page.append(memory);
 }
-async function budgets(){
-  const v=++epoch,data=await api("limits");
+async function budgets(scope=""){
+  const query="?scope="+encodeURIComponent(scope);
+  const v=++epoch,data=await api("limits"+query);
+  const [scopeBox,profile]=field("Profile path · leave empty for all projects",scope);
+  const [why,reason]=field("Reason for this change","Local operator change");
   if(v!==epoch)return;
   const inputs={}, fields=box("cols");
   for(const [key,value] of Object.entries(data.limits)){
@@ -183,20 +199,25 @@ async function budgets(){
     inputs[key]=input; fields.append(label);
   }
   const confirm=box("actions");
-  const preview=button("Preview limits",()=>{
+  const preview=button("Preview limits",async()=>{
     const limits=Object.fromEntries(Object.entries(inputs).map(([k,node])=>[k,Number(node.value)]));
-    confirm.replaceChildren(el("pre",JSON.stringify(limits,null,2)),
-      button("Apply this revision",async()=>{await api("limits",{version:data.version,limits});await budgets();}));
+    const body={version:data.version,scope,limits,reason:reason.value};
+    const overview=await api("limits/preview",body);
+    confirm.replaceChildren(title("Effective limits and affected runs"),el("pre",JSON.stringify(overview,null,2)),
+      button("Apply this revision",async()=>{await api("limits",body);await budgets(scope);}));
   });
   const actions=box("actions",preview);
   if(data.version>1)actions.append(button("Preview previous version",async()=>{
-    const last=await api("limits?version="+(data.version-1));
+    const last=await api("limits"+query+"&version="+(data.version-1));
     for(const [key,node] of Object.entries(inputs))node.value=last.limits[key];
     preview.click();
   },"secondary"));
-  fields.oninput=()=>confirm.replaceChildren();
+  fields.oninput=reason.oninput=()=>confirm.replaceChildren();
+  profile.oninput=()=>{confirm.replaceChildren();preview.disabled=profile.value.trim()!==scope;};
   page.replaceChildren(heading("Budgets"),hint("Local profile · version "+data.version+" · changes apply at the next reservation or checkpoint."),
-    box("card",fields,actions,confirm));
+    box("card",scopeBox,hint("Example paths include documents, documents/build and documents/build/qa."),
+      button("Load profile",()=>budgets(profile.value.trim()),"secondary")),
+    box("card",title(scope||"All local projects"),fields,why,actions,confirm));
 }
 async function guests(){
   const v=++epoch,rows=await api("guests");
@@ -205,7 +226,9 @@ async function guests(){
   const result=box("");
   page.replaceChildren(heading("Guest access"),hint("Visitors can view only the synthetic replay. Send the one-time code privately."),
     box("card",box("cols",n,h),button("Create invitation",async()=>{
-      const invite=await api("guests",{name:name.value,hours:Number(hours.value)});
+      const expires=Math.floor(Date.now()/1000)+3600*Number(hours.value);
+      if(!window.confirm("Invite "+name.value+" to view the replay until "+date(expires)+"?"))return;
+      const invite=await api("guests",{name:name.value,hours:Number(hours.value),expires});
       result.replaceChildren(el("pre",invite.name+"\n"+invite.code+"\nRedeem before "+date(invite.redeem_until)),
          button("Hide code and refresh",guests,"secondary"));
     }),result));
