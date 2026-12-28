@@ -138,16 +138,7 @@ def run(args, store):
 
         return {"snapshot": export(store, args.output)}
     if name == "status":
-        return (
-            {
-                **store.get(args.id),
-                "events": store.history(args.id),
-                "allowance": store.allowance(store.get(args.id)),
-                "tokens": store.tokens(args.id),
-            }
-            if args.id
-            else store.recent()
-        )
+        return store.detail(args.id) if args.id else store.recent()
     if name == "remember":
         return {"decision": store.remember(args.id, args.revision)}
     if name == "release":

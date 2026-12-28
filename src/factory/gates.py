@@ -74,6 +74,13 @@ def environment(code):
         for name in ("demo.yaml", "export_service.py", "verify_export.py", "probe.py", "gates.rego")
     ]
     paths.extend([LOCK, Path(__file__), ASSETS.parent / "sandbox.py", cache / "db" / "trivy.db"])
+    # This Windows profile uses the dedicated Checkov venv. Its launcher is version-independent.
+    checkov = Path(shutil.which(tool("checkov")[0]) or tool("checkov")[0])
+    site = checkov.parent.parent / "Lib" / "site-packages"
+    records = list(site.glob("checkov-*.dist-info/RECORD"))
+    if len(records) != 1:
+        raise ValueError("Checkov distribution not identified")
+    paths.extend([records[0], records[0].with_name("METADATA"), site / "checkov" / "main.py"])
     for name in ("checkov", "opa", "trivy"):
         for command in tool(name):
             paths.append(Path(shutil.which(command) or command))
@@ -128,6 +135,11 @@ def scan(code):
     """Scan precisely the staged service and manifest, without passing repository credentials."""
     cache = cache_dir()
     evidence = {"checkov": False, "trivy": False, "code_digest": fingerprint(code)}
+    try:
+        evidence["inputs"] = environment(code)
+        evidence["trivy_db"] = database(cache)
+    except ERRORS:
+        return {**evidence, "error": "Missing tools, Checkov installation or current database"}
     with tempfile.TemporaryDirectory(prefix="factory-scan-") as tmp:
         path = Path(tmp)
         (path / "selector.py").write_text(code, encoding="ascii")
@@ -138,7 +150,6 @@ def scan(code):
                 [
                     *tool("checkov"),
                     "--compact",
-                    "--quiet",
                     "--skip-download",
                     "--framework",
                     "kubernetes",
@@ -159,8 +170,24 @@ def scan(code):
                 or not summary["checkov_version"]
             ):
                 raise ValueError("malformed Checkov report")
+            checks = data["results"]
+            passed = checks["passed_checks"]
             evidence["checkov"] = (
                 status == 0
+                and data["check_type"] == "kubernetes"
+                and summary["resource_count"] == 1
+                and checks["failed_checks"] == []
+                and checks["skipped_checks"] == []
+                and checks["parsing_errors"] == []
+                and isinstance(passed, list)
+                and len(passed) == summary["passed"]
+                and all(
+                    row["check_result"]["result"] == "PASSED"
+                    and row["file_path"] == "/demo.yaml"
+                    and row["resource"] == "ConfigMap.synthetic.export-demo"
+                    for row in passed
+                )
+                and "CKV_K8S_21" in {row["check_id"] for row in passed}
                 and summary["passed"] > 0
                 and summary["parsing_errors"] == summary["failed"] == summary["skipped"] == 0
             )
@@ -170,8 +197,6 @@ def scan(code):
             evidence["checkov"] = False
             evidence["iac_error"] = "Checkov missing or report invalid"
         try:
-            evidence["inputs"] = environment(code)
-            evidence["trivy_db"] = database(cache)
             shutil.copyfile(LOCK, path / "requirements.txt")
             packages = set((path / "requirements.txt").read_text(encoding="utf8").splitlines())
             command = [
@@ -229,6 +254,23 @@ def authorize(decision):
                 ],
                 tmp,
             )
-            return status == 0 and verdict["result"][0]["expressions"][0]["value"] is True
-        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+            rows = verdict["result"]
+            if status or verdict.get("errors") or not isinstance(rows, list) or len(rows) != 1:
+                return False
+            expressions = rows[0]["expressions"]
+            return (
+                isinstance(expressions, list)
+                and len(expressions) == 1
+                and expressions[0]["text"] == "data.factory.allow"
+                and expressions[0]["value"] is True
+            )
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            IndexError,
+            subprocess.SubprocessError,
+        ):
             return False

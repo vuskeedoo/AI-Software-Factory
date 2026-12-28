@@ -119,3 +119,23 @@ def test_audit_has_attribution_without_secrets(pair):
     assert events[-2]["kind"] == "redeemed" and events[-2]["detail"] == visitor["id"]
     assert events[-1]["actor"] == visitor["id"] and "403 approve" in events[-1]["detail"]
     assert visitor["code"] not in str(events) and operator["code"] not in str(events)
+
+
+def test_redemption_expires_while_waiting_for_database(pair, monkeypatch):
+    import time
+    from contextlib import contextmanager
+
+    store, _ = pair
+    ticket = store.invite("Guest")
+    original = store.tx
+
+    @contextmanager
+    def delayed():
+        with original() as sql:
+            monkeypatch.setattr(time, "time", lambda: ticket["redeem_until"])
+            yield sql
+
+    monkeypatch.setattr(store, "tx", delayed)
+    with pytest.raises(Conflict, match="expired"):
+        store.redeem(ticket["name"], ticket["code"])
+    assert not store.visitors()[0]["enrolled"]

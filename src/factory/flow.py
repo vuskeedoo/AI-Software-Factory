@@ -12,7 +12,7 @@ os.environ["LANGCHAIN_TRACING_V2"] = "false"
 from langgraph.graph import END, START, StateGraph
 
 from . import agents, gates, sandbox, workspace
-from .budget import Busy
+from .budget import STEPS, Busy
 from .store import Conflict, new_id
 
 
@@ -82,18 +82,30 @@ class Factory:
             self.store.validate(sql, run)
         if run["target"] != "local":
             raise Conflict("Only the local target is supported")
-        if run["next"] == "plan" and "spec" not in run["approvals"]:
+        if run["next"] in ("plan", "draft_plan") and "spec" not in run["approvals"]:
             raise Conflict("Missing specification approval")
-        if run["next"] not in ("intake", "plan", None) and set(run["approvals"]) != {
+        if run["next"] not in ("intake", "draft_spec", "plan", "draft_plan", None) and set(
+            run["approvals"]
+        ) != {
             "spec",
             "plan",
         }:
             raise Conflict("Missing approval")
 
     def _handoff(self, run, phase):
+        # The previous node durably saved the model response before projecting any files.
+        work = {**run, "documents": {**run["documents"], **run.get("draft", {})}}
+        workspace.project_files(self.store, work)
+        run["documents"] = work["documents"]
+        run.pop("draft", None)
         run["revision"] = workspace.revision(run, phase)
         run["phase"] = phase
-        workspace.project_files(self.store, run)
+
+    def draft_spec(self, run):
+        return self._handoff(run, "spec")
+
+    def draft_plan(self, run):
+        return self._handoff(run, "plan")
 
     def intake(self, run):
         run["memory"] = self.store.recall(run["project"])
@@ -112,7 +124,7 @@ class Factory:
         if run["mode"] in {"investigate", "maintain", "review"}:
             run["phase"] = "advisory"
             return None
-        docs = run["documents"]
+        docs = {}
         docs["intent"] = (
             "# Request\n\n"
             + quote(run["request"])
@@ -145,18 +157,20 @@ class Factory:
             "## Recovery\n\nDisable downloads and restore the previous revision on a boundary failure.\n\n"
             f"## Approved project sources\n\n{sources}\n\n## Question\n\n{quote(result.question)}\n"
         )
-        return self._handoff(run, "spec")
+        run["draft"] = docs
+        return "draft_spec"
 
     def plan(self, run):
         result = agents.invoke(self.store, run, "architect", {"spec": run["documents"]["spec"]})
-        run["documents"]["plan"] = (
+        run["draft"] = {}
+        run["draft"]["plan"] = (
             "# Implementation plan\n\n"
             + quote(result.summary)
             + "\n\n## Authorized scope\n\nOnly the local synthetic sample. Modify selector.py, "
             "inspect demo.yaml and run the protected verification harness in isolation. "
             "Test a known failure first. Stop at review. No external publication or promotion.\n"
         )
-        return self._handoff(run, "plan")
+        return "draft_plan"
 
     def engineer(self, run):
         context = {"requirement": run["boundary"], "last_failure": run.get("failure", "")}
@@ -279,35 +293,30 @@ class Factory:
         def route(state):
             return state["run"]["next"] or END
 
-        roles = {
-            "intake": "orchestrator",
-            "plan": "architect",
-            "engineer": "engineer",
-            "commit": "engineer",
-            "platform": "platform",
-            "scan": "platform",
-            "qa": "qa",
-            "negative": "qa",
-            "verify": "qa",
-            "review": "reviewer",
-        }
+        roles = STEPS
 
         def wrap(name):
             def execute(state):
                 live = state["run"]
+                live["blocked_role"] = roles[name]
                 self._check(live)
                 tick()
                 if name in {"qa", "negative", "verify", "review"}:
                     self.evidence(live)
-                self.store.enforce(live, roles[name])
+                self.store.enforce(live, roles[name], lease)
                 following = getattr(self, name)(live)
                 tick()
                 # Persist the next safe entry point, including operations already committed to Git.
                 if following is not None:
                     live["next"] = following
-                self.store.enforce(live, roles[name])
+                self.store.enforce(live, roles[name], lease)
                 live["next"] = following
-                self.store.checkpoint(live, lease, name, finished=following is None)
+                live.pop("blocked_role", None)
+                try:
+                    self.store.checkpoint(live, lease, name, finished=following is None)
+                except Conflict:
+                    live["next"] = name
+                    raise
                 return {"run": live}
 
             return execute

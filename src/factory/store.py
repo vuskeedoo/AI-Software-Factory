@@ -12,7 +12,7 @@ from pathlib import Path
 from sqlalchemy import URL, create_engine
 from sqlalchemy.pool import NullPool
 
-from .budget import Budgets, Conflict, Limits, profile, read_limits
+from .budget import STEPS, Budgets, Conflict, Limits, capacity, profile
 
 actor = ContextVar("factory_actor", default="local-owner")
 WORKABLE = {"queued", "planning", "building", "paused", "waiting"}
@@ -31,6 +31,7 @@ def home():
 
 
 SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS worker_slots(run TEXT PRIMARY KEY,scope TEXT)",
     "CREATE TABLE IF NOT EXISTS profiles(version INTEGER PRIMARY KEY, scope TEXT, body TEXT)",
     "CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, project TEXT, phase TEXT, body TEXT, updated INTEGER, lease TEXT, until INTEGER)",
     "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, ts INTEGER, run TEXT, kind TEXT, detail TEXT)",
@@ -99,6 +100,7 @@ class Store(Budgets):
                     "UPDATE runs SET phase='superseded',body=?,updated=? WHERE id=?",
                     (json.dumps(old), int(time.time()), prior_id),
                 )
+                sql("UPDATE decisions SET active=0 WHERE source=?", (prior_id,))
                 self.event(sql, prior_id, "superseded", run["id"])
             sql(
                 "INSERT INTO runs VALUES(?,?,?,?,?,NULL,0)",
@@ -126,6 +128,16 @@ class Store(Budgets):
         with self.tx() as sql:
             return self.read(sql, rid)
 
+    def detail(self, rid):
+        run = self.get(rid)
+        return {
+            **run,
+            "history": self.history(rid),
+            "tokens": self.tokens(rid),
+            "allowance": self.allowance(run),
+            "resumable": run["phase"] in WORKABLE,
+        }
+
     def waiting(self):
         with self.tx() as sql:
             now = int(time.time())
@@ -137,36 +149,48 @@ class Store(Budgets):
             ).scalar()
 
     def claim(self, rid):
-        now = int(time.time())
         with self.tx() as sql:
+            now = int(time.time())
             run = self.read(sql, rid)
             if run["phase"] not in WORKABLE:
                 raise Conflict("Run is at a decision or has finished")
-            if sql("SELECT until FROM runs WHERE id=?", (rid,)).scalar() > now:
+            prior, until, updated = sql(
+                "SELECT lease,until,updated FROM runs WHERE id=?", (rid,)
+            ).one()
+            if until > now:
                 raise Conflict("A worker holds this run")
-            if (
-                sql("SELECT COUNT(*) FROM runs WHERE until>?", (now,)).scalar()
-                >= read_limits(sql, profile(run))["limits"]["workers"]
-            ):
+            if prior:
+                # A dead worker never settled this interval. Bound the charge by its lease.
+                charge = max(0, min(600, now - updated)) * 1000
+                run["active_ms"] += charge
+                self.event(sql, rid, "reconciled abandoned worker", str(charge))
+            role = STEPS[run["next"]]
+            if not capacity(sql, run, role):
                 run["phase"] = "waiting"
                 sql(
-                    "UPDATE runs SET body=?,phase='waiting',updated=? WHERE id=?",
+                    "UPDATE runs SET body=?,phase='waiting',updated=?,lease=NULL,until=0 WHERE id=?",
                     (json.dumps(run), now, rid),
                 )
                 self.event(sql, rid, "waiting", "worker capacity")
                 return run, None
             lease = new_id()
             if not sql(
-                "UPDATE runs SET lease=?,until=? WHERE id=? AND until<=?",
-                (lease, now + 600, rid, now),
+                "UPDATE runs SET lease=?,until=?,updated=?,body=? WHERE id=? AND until<=?",
+                (lease, now + 600, now, json.dumps(run), rid, now),
             ).rowcount:
                 raise Conflict("A worker holds this run")
+            sql("INSERT OR REPLACE INTO worker_slots VALUES (?,?)", (rid, profile(run, role)))
             self.event(sql, rid, "claimed")
             return run, lease
 
     def checkpoint(self, run, lease, step, finished=False):
-        now = int(time.time())
         with self.tx() as sql:
+            now = int(time.time())
+            if step == "review" and finished:
+                self.validate(sql, run)
+                self.check_budget(sql, run, "reviewer")
+            if finished:
+                sql("DELETE FROM worker_slots WHERE run=?", (run["id"],))
             if not sql(
                 "UPDATE runs SET body=?,phase=?,updated=?,lease=?,until=? WHERE id=? AND lease=? AND until>?",
                 (
@@ -296,9 +320,9 @@ class Store(Budgets):
         }
 
     def redeem(self, name, code):
-        now = int(time.time())
         session = secrets.token_urlsafe(32)
         with self.tx() as sql:
+            now = int(time.time())
             sql("DELETE FROM attempts WHERE ts<=?", (now - 60,))
             if sql("SELECT COUNT(*) FROM attempts").scalar() >= 10:
                 raise Conflict("Too many attempts")

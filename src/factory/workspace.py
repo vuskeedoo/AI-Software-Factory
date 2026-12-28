@@ -190,9 +190,21 @@ def feature(store, run):
             write_file(store, source, run["proposal"])
         # Resume between an authorized write and staging. A staged edit must match the proposal.
         staged = set(_git(folder, "diff", "--cached", "--name-only").splitlines())
+        if _git(folder, "diff", "--cached", "--name-only", "--diff-filter=am"):
+            raise Conflict("Unexpected staged edit")
         allowed = {"selector.py", *docs}
         if staged - allowed or (staged and _git(folder, "diff", "--name-only")):
             raise Conflict("Unexpected staged changes")
+        for name in staged:
+            mode, blob, stage = (
+                _git(folder, "ls-files", "--stage", "--", name).split("\t")[0].split()
+            )
+            if (
+                mode != "100644"
+                or stage != "0"
+                or blob != _git(folder, "hash-object", "--no-filters", "--", name)
+            ):
+                raise Conflict("Unexpected staged content")
         if not all(matches(folder / name, body) for name, body in desired.items()):
             raise Conflict("Local revision changed")
         _git(folder, "add", "--", *sorted(allowed))

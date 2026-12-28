@@ -144,7 +144,7 @@ async function detail(id){
     hint(r.request),box("row",badge(state.replaceAll("_"," "),state==="paused"),el("code",r.model+"  /  "+id)),
     box("stats",stat("Agent calls",r.roles.length),stat("Tokens",r.tokens),stat("Repairs",r.repairs)));
   if(r.error)page.append(box("card",title(state==="waiting"?"Waiting for capacity":"Run paused"),hint(r.error)));
-  page.append(details("Remaining allowance",JSON.stringify(r.allowance.remaining,null,2)));
+  page.append(details("Remaining allowance · "+r.allowance.scope,JSON.stringify(r.allowance.remaining,null,2)));
   const docs=box("card",title("Work item"));
   for(const [name,body] of Object.entries(r.documents))docs.append(details(name+".md",body,name===state));
   if (r.revision) docs.append(details("Decision revision",r.revision));
@@ -207,8 +207,9 @@ async function budgets(scope=""){
       button("Apply this revision",async()=>{await api("limits",body);await budgets(scope);}));
   });
   const actions=box("actions",preview);
-  if(data.version>1)actions.append(button("Preview previous version",async()=>{
-    const last=await api("limits"+query+"&version="+(data.version-1));
+  const [versionBox,version]=field("Restore version",data.version-1,"number");
+  if(data.version>1)actions.append(versionBox,button("Preview saved version",async()=>{
+    const last=await api("limits"+query+"&version="+Number(version.value));
     for(const [key,node] of Object.entries(inputs))node.value=last.limits[key];
     preview.click();
   },"secondary"));

@@ -13,7 +13,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .agents import MODELS
 from .agents import Request as Work
 from .flow import Factory
-from .store import WORKABLE, Conflict, Limits, Store, actor
+from .store import Conflict, Limits, Store, actor
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "factory_session"
@@ -63,6 +63,7 @@ def operator(person=signed_in):
 
 def app_for(store: Store):
     async def serve_waiting():
+        actor.set("queue-worker")
         while True:
             await asyncio.sleep(2)
             rid = await asyncio.to_thread(store.waiting)
@@ -172,14 +173,7 @@ def app_for(store: Store):
 
     @app.get("/api/runs/{rid}", dependencies=guard)
     def detail(rid: str):
-        run = store.get(rid)
-        return {
-            **run,
-            "history": store.history(rid),
-            "tokens": store.tokens(rid),
-            "allowance": store.allowance(run),
-            "resumable": run["phase"] in WORKABLE,
-        }
+        return store.detail(rid)
 
     @app.post("/api/runs/{rid}/work", dependencies=guard)
     def advance(rid: str):

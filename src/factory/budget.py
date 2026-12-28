@@ -26,6 +26,43 @@ class Limits(BaseModel):
     external_usd: Literal[0] = 0
 
 
+STEPS = {
+    "intake": "orchestrator",
+    "draft_spec": "orchestrator",
+    "plan": "architect",
+    "draft_plan": "architect",
+    "engineer": "engineer",
+    "commit": "engineer",
+    "platform": "platform",
+    "scan": "platform",
+    "qa": "qa",
+    "negative": "qa",
+    "verify": "qa",
+    "review": "reviewer",
+}
+
+
+def capacity(sql, run, role):
+    """An existing lease keeps its place on reductions. A new entrant joins last."""
+    active = sql(
+        "SELECT r.id,s.scope FROM runs r JOIN worker_slots s ON r.id=s.run WHERE r.until>? ORDER BY r.rowid",
+        (int(time.time()),),
+    ).all()
+    path = profile(run, role)
+    parts = path.split("/")
+    for depth in range(len(parts) + 1):
+        scope = "/".join(parts[:depth])
+        holders = [
+            rid
+            for rid, held in active
+            if not scope or held == scope or held.startswith(scope + "/")
+        ]
+        position = holders.index(run["id"]) if run["id"] in holders else len(holders)
+        if position >= read_limits(sql, scope)["limits"]["workers"]:
+            return False
+    return True
+
+
 def profile(run, role=None):
     return "/".join(p for p in [run["project"], run.get("mode"), role] if p)
 
@@ -149,23 +186,36 @@ class Budgets:
 
     def allowance(self, run, role=None):
         with self.tx() as sql:
+            role = role or run.get("blocked_role") or STEPS.get(run.get("next"))
             data = read_limits(sql, profile(run, role))
             return {**data, "remaining": remaining(sql, run, data["limits"])}
 
-    def enforce(self, run, role=None):
+    def enforce(self, run, role, lease):
         with self.tx() as sql:
-            cap = read_limits(sql, profile(run, role))["limits"]
-            consumed = usage(sql, run)
-            for key, amount in consumed.items():
-                # The last permitted repair can finish. Another attempt requires a new reservation.
-                if amount > cap[key] or (amount == cap[key] and key != "repairs"):
-                    raise Conflict(f"Budget reached for {key}. Check local limits.")
+            if not sql(
+                "SELECT 1 FROM runs WHERE id=? AND lease=? AND until>?",
+                (run["id"], lease, int(time.time())),
+            ).scalar():
+                raise Conflict("Lost worker lease")
+            if not capacity(sql, run, role):
+                raise Busy("Waiting for worker capacity")
+            sql("INSERT OR REPLACE INTO worker_slots VALUES (?,?)", (run["id"], profile(run, role)))
+            self.check_budget(sql, run, role)
+
+    @staticmethod
+    def check_budget(sql, run, role):
+        cap = read_limits(sql, profile(run, role))["limits"]
+        consumed = usage(sql, run)
+        for key, amount in consumed.items():
+            # The last permitted repair can finish. Another attempt requires a new reservation.
+            if amount > cap[key] or (amount == cap[key] and key != "repairs"):
+                raise Conflict(f"Budget reached for {key}. Check local limits.")
 
     def reserve(self, run, amount, role=None):
         from .store import new_id
 
-        now = int(time.time())
         with self.tx() as sql:
+            now = int(time.time())
             limits = read_limits(sql, profile(run, role))["limits"]
             left = remaining(sql, run, limits)
             if min(left["run_tokens"], left["project_tokens_daily"]) < amount:

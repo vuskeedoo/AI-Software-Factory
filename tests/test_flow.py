@@ -370,7 +370,9 @@ def test_incomplete_scanner_report_blocks_review(monkeypatch, result):
 def test_revision_supersedes_the_original_without_inheriting_approval(store):
     f = Factory(store)
     plan = accept(f, start(f))
+    store.remember(plan["id"], plan["approvals"]["spec"])
     revised = f.revise(plan["id"], plan["revision"], "Schedule the report nightly.")
+    assert not store.recall("documents")
     assert store.get(plan["id"])["phase"] == "superseded"
     with pytest.raises(Conflict):
         f.approve(plan["id"], plan["revision"])
@@ -379,3 +381,147 @@ def test_revision_supersedes_the_original_without_inheriting_approval(store):
     draft = f.work(revised["id"])
     assert not draft["approvals"] and draft["phase"] == "spec" and not draft["compatible"]
     assert "nightly" in draft["documents"]["intent"]
+
+
+def test_scope_worker_capacity_role_and_lowering(store):
+    from factory.budget import Busy
+
+    f = Factory(store)
+    store.configure(1, Limits(workers=1), "documents/build/qa")
+    a, b = [f.submit(agents.Request(model="fixture")) for _ in range(2)]
+    _, la = store.claim(a["id"])
+    _, lb = store.claim(b["id"])
+    store.enforce(a, "qa", la)
+    with pytest.raises(Busy):
+        store.enforce(b, "qa", lb)
+    store.configure(2, Limits(workers=1))
+    store.enforce(a, "qa", la)
+    with pytest.raises(Busy):
+        store.enforce(b, "orchestrator", lb)
+    store.checkpoint(a, la, "complete", finished=True)
+    store.enforce(b, "qa", lb)
+    with pytest.raises(Conflict, match="lease"):
+        store.enforce(a, "qa", la)
+
+
+def test_other_projects_do_not_consume_local_slots(store):
+    store.configure(1, Limits(workers=1), "documents")
+    f = Factory(store)
+    for project in ("other", "documents"):
+        run = f.submit(agents.Request(project=project))
+        assert store.claim(run["id"])[1]
+    store.configure(2, Limits(workers=1, run_tokens=0), "documents/build/qa")
+    run["next"] = "negative"
+    assert store.allowance(run)["remaining"]["run_tokens"] == 0
+
+
+def test_abandoned_worker_time_is_not_free(store):
+    store.configure(1, Limits(seconds=30))
+    f = Factory(store)
+    rid = f.submit(agents.Request(model="fixture"))["id"]
+    store.claim(rid)
+    with store.tx() as sql:
+        sql("UPDATE runs SET updated=updated-40,until=0")
+    result = f.work(rid)
+    assert result["phase"] == "paused" and result["active_ms"] >= 40000 and not result["roles"]
+
+
+@pytest.mark.parametrize("stage", ["spec", "plan"])
+def test_interrupted_draft_reuses_saved_response(store, monkeypatch, stage):
+    f = Factory(store)
+    run = f.submit(agents.Request(model="fixture"))
+    if stage == "plan":
+        draft = f.work(run["id"])
+        f.approve(run["id"], draft["revision"])
+    original = workspace.project_files
+
+    def interrupt(*args):
+        original(*args)
+        raise SystemExit
+
+    monkeypatch.setattr(workspace, "project_files", interrupt)
+    with pytest.raises(SystemExit):
+        f.work(run["id"])
+    saved = store.get(run["id"])
+    assert saved["next"] == "draft_" + stage
+    with store.tx() as sql:
+        sql("UPDATE runs SET until=0")
+    monkeypatch.setattr(workspace, "project_files", original)
+    monkeypatch.setattr(agents, "invoke", lambda *args: pytest.fail("repeated inference"))
+    resumed = f.work(run["id"])
+    assert resumed["phase"] == stage
+    assert resumed["documents"][stage] == saved["draft"][stage]
+
+
+def test_final_decision_checks_retirement_under_lock(store, checks, monkeypatch):
+    f = Factory(store)
+    source = start(f)
+    accept(f, source)
+    uid = store.remember(source["id"], source["revision"])
+    plan = accept(f, start(f))
+
+    def retire_rule(decision):
+        store.retire(uid)
+        return True
+
+    monkeypatch.setattr(gates, "authorize", retire_rule)
+    paused = accept(f, plan)
+    assert paused["phase"] == "paused" and paused["next"] == "review"
+    assert "retired" in paused["error"] and not paused.get("policy")
+
+
+def test_staged_deletion_is_preserved_after_interrupted_write(store, checks, monkeypatch):
+    f = Factory(store)
+    plan = accept(f, start(f))
+    original = workspace._git
+
+    def interrupt(folder, *args):
+        if args[0] == "add" and any(a.endswith("spec.md") for a in args):
+            raise OSError("interrupt")
+        return original(folder, *args)
+
+    monkeypatch.setattr(workspace, "_git", interrupt)
+    paused = accept(f, plan)
+    assert paused["next"] == "commit"
+    monkeypatch.setattr(workspace, "_git", original)
+    folder = workspace.folder_for(store, paused)
+    original(folder, "rm", "--cached", "--", "selector.py")
+    resumed = f.work(plan["id"])
+    assert resumed["phase"] == "paused" and "staged" in resumed["error"]
+    assert original(folder, "diff", "--cached", "--name-status") == "D\tselector.py"
+
+
+def test_reject_contradictory_checkov_and_opa(monkeypatch):
+    monkeypatch.setattr(gates, "environment", lambda code: "current")
+    monkeypatch.setattr(gates, "database", lambda cache: "test")
+    report = {
+        "check_type": "kubernetes",
+        "summary": {
+            "passed": 1,
+            "failed": 0,
+            "parsing_errors": 0,
+            "skipped": 0,
+            "resource_count": 1,
+            "checkov_version": "test",
+        },
+        "results": {
+            "failed_checks": [{}],
+            "passed_checks": [
+                {
+                    "check_id": "CKV_K8S_21",
+                    "check_result": {"result": "PASSED"},
+                    "file_path": "/demo.yaml",
+                    "resource": "ConfigMap.synthetic.export-demo",
+                }
+            ],
+            "skipped_checks": [],
+            "parsing_errors": [],
+        },
+    }
+    monkeypatch.setattr(gates, "_json", lambda *args: (report, 0))
+    assert not gates.scan("sample")["checkov"]
+    report["results"]["failed_checks"] = []
+    assert gates.scan("sample")["checkov"]
+    row = {"expressions": [{"text": "data.factory.allow", "value": True}]}
+    monkeypatch.setattr(gates, "_json", lambda *args: ({"result": [row, row]}, 0))
+    assert not gates.authorize({})
