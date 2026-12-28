@@ -3,7 +3,7 @@
 import os
 import subprocess
 import time
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 # Avoid implicit telemetry callbacks in the offline profile.
 os.environ["LANGSMITH_TRACING"] = "false"
@@ -15,9 +15,44 @@ from . import agents, gates, sandbox, workspace
 from .budget import STEPS, Busy
 from .store import Conflict, new_id
 
+Step = Literal[
+    "intake",
+    "draft_spec",
+    "plan",
+    "draft_plan",
+    "engineer",
+    "commit",
+    "platform",
+    "scan",
+    "qa",
+    "negative",
+    "verify",
+    "review",
+]
+
+
+class Checkpoint(TypedDict):
+    """Fields every run persists before any agent is dispatched."""
+
+    id: str
+    project: str
+    mode: agents.Mode
+    model: agents.Model
+    request: str
+    target: Literal["local"]
+    phase: str
+    next: Step | None
+    documents: dict[str, str]
+    approvals: dict[str, str]
+    boundary: str
+    memory: list[dict]
+    roles: list[dict]
+    active_ms: int
+    repairs: int
+
 
 class State(TypedDict):
-    run: dict
+    run: Checkpoint
 
 
 def quote(text):
@@ -29,7 +64,7 @@ class Factory:
         self.store = store
 
     def submit(self, request: agents.Request, *, previous=None):
-        run = {
+        run: Checkpoint = {
             **request.model_dump(),
             "id": new_id(),
             "phase": "queued",
@@ -192,7 +227,7 @@ class Factory:
         for name in ("scans", "proof", "negative", "policy"):
             run.pop(name, None)
 
-    def evidence(self, run):
+    def require_current_evidence(self, run):
         workspace.check_candidate(self.store, run)
         if not gates.current(run["code"], run.get("scans", {})):
             self.invalidate(run)
@@ -236,6 +271,7 @@ class Factory:
     def repair(self, run):
         run["failed_code"] = run["code"]
         if run["repairs"] >= self.store.allowance(run, "engineer")["limits"]["repairs"]:
+            run["blocked_role"] = "engineer"
             raise Conflict("Repair limit reached")
         run["failure"] = (
             "Candidate failed independent verification. Check tenant AND complete status."
@@ -261,7 +297,7 @@ class Factory:
         if not reviewer.acceptable:
             return self.repair(run)
         self._check(run)
-        self.evidence(run)
+        self.require_current_evidence(run)
         decision = {
             "action": "prepare_review",
             "target": "local",
@@ -275,7 +311,7 @@ class Factory:
         if not run["policy"]:
             run["next"] = "scan"
             raise Conflict("Local review blocked. Inspect scanners, database freshness and OPA.")
-        self.evidence(run)
+        self.require_current_evidence(run)
         run["phase"] = "fixture_verified" if run["model"] == "fixture" else "review_ready"
         return None
 
@@ -302,7 +338,7 @@ class Factory:
                 self._check(live)
                 tick()
                 if name in {"qa", "negative", "verify", "review"}:
-                    self.evidence(live)
+                    self.require_current_evidence(live)
                 self.store.enforce(live, roles[name], lease)
                 following = getattr(self, name)(live)
                 tick()

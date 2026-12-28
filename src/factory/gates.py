@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from email.parser import BytesHeaderParser
 from functools import lru_cache
 from hashlib import file_digest
 from pathlib import Path
@@ -66,6 +67,31 @@ def _binary_digest(path, size, modified):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def checkov_installation():
+    # The Windows profile's dedicated environment has a version-independent launcher.
+    checkov = Path(shutil.which(tool("checkov")[0]) or tool("checkov")[0])
+    site = checkov.parent.parent / "Lib" / "site-packages"
+    records = list(site.glob("checkov-*.dist-info/RECORD"))
+    if len(records) != 1:
+        raise ValueError("Checkov distribution not identified")
+    metadata = records[0].with_name("METADATA")
+    with metadata.open("rb") as stream:
+        package = BytesHeaderParser().parse(stream)
+    if package["Name"] != "checkov" or not package["Version"]:
+        raise ValueError("Invalid Checkov package")
+    root = site / "checkov"
+    checks = sorted((root / "kubernetes").rglob("*.py"))
+    if not checks:
+        raise ValueError("Missing Kubernetes checks")
+    return package["Version"], [
+        records[0],
+        metadata,
+        root / "main.py",
+        root / "version.py",
+        *checks,
+    ]
+
+
 def environment(code):
     cache = cache_dir()
     db = database(cache)
@@ -74,13 +100,8 @@ def environment(code):
         for name in ("demo.yaml", "export_service.py", "verify_export.py", "probe.py", "gates.rego")
     ]
     paths.extend([LOCK, Path(__file__), ASSETS.parent / "sandbox.py", cache / "db" / "trivy.db"])
-    # This Windows profile uses the dedicated Checkov venv. Its launcher is version-independent.
-    checkov = Path(shutil.which(tool("checkov")[0]) or tool("checkov")[0])
-    site = checkov.parent.parent / "Lib" / "site-packages"
-    records = list(site.glob("checkov-*.dist-info/RECORD"))
-    if len(records) != 1:
-        raise ValueError("Checkov distribution not identified")
-    paths.extend([records[0], records[0].with_name("METADATA"), site / "checkov" / "main.py"])
+    _, distribution = checkov_installation()
+    paths.extend(distribution)
     for name in ("checkov", "opa", "trivy"):
         for command in tool(name):
             paths.append(Path(shutil.which(command) or command))
@@ -105,7 +126,8 @@ def current(code, evidence):
 
 def trivy_findings(report, packages):
     if (
-        report["SchemaVersion"] != 2
+        type(report["SchemaVersion"]) is not int
+        or report["SchemaVersion"] != 2
         or report["ArtifactType"] != "filesystem"
         or report["ArtifactName"] != "."
         or not isinstance(report["Results"], list)
@@ -164,10 +186,10 @@ def scan(code):
             if (
                 any(
                     type(summary[k]) is not int
-                    for k in ("passed", "failed", "parsing_errors", "skipped")
+                    for k in ("passed", "failed", "parsing_errors", "skipped", "resource_count")
                 )
                 or not isinstance(summary["checkov_version"], str)
-                or not summary["checkov_version"]
+                or summary["checkov_version"] != checkov_installation()[0]
             ):
                 raise ValueError("malformed Checkov report")
             checks = data["results"]
@@ -255,7 +277,12 @@ def authorize(decision):
                 tmp,
             )
             rows = verdict["result"]
-            if status or verdict.get("errors") or not isinstance(rows, list) or len(rows) != 1:
+            if (
+                status
+                or verdict.get("errors", []) != []
+                or not isinstance(rows, list)
+                or len(rows) != 1
+            ):
                 return False
             expressions = rows[0]["expressions"]
             return (

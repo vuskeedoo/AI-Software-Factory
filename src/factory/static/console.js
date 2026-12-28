@@ -144,7 +144,7 @@ async function detail(id){
     hint(r.request),box("row",badge(state.replaceAll("_"," "),state==="paused"),el("code",r.model+"  /  "+id)),
     box("stats",stat("Agent calls",r.roles.length),stat("Tokens",r.tokens),stat("Repairs",r.repairs)));
   if(r.error)page.append(box("card",title(state==="waiting"?"Waiting for capacity":"Run paused"),hint(r.error)));
-  page.append(details("Remaining allowance · "+r.allowance.scope,JSON.stringify(r.allowance.remaining,null,2)));
+  page.append(details("Remaining allowance · "+r.allowance.scope, "Active time used "+(r.active_ms/1000).toFixed(2)+" s\n"+JSON.stringify(r.allowance.remaining,null,2)));
   const docs=box("card",title("Work item"));
   for(const [name,body] of Object.entries(r.documents))docs.append(details(name+".md",body,name===state));
   if (r.revision) docs.append(details("Decision revision",r.revision));

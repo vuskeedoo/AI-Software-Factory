@@ -492,6 +492,7 @@ def test_staged_deletion_is_preserved_after_interrupted_write(store, checks, mon
 
 
 def test_reject_contradictory_checkov_and_opa(monkeypatch):
+    monkeypatch.setattr(gates, "checkov_installation", lambda: ("test", []))
     monkeypatch.setattr(gates, "environment", lambda code: "current")
     monkeypatch.setattr(gates, "database", lambda cache: "test")
     report = {
@@ -522,6 +523,56 @@ def test_reject_contradictory_checkov_and_opa(monkeypatch):
     assert not gates.scan("sample")["checkov"]
     report["results"]["failed_checks"] = []
     assert gates.scan("sample")["checkov"]
+    report["summary"]["resource_count"] = True
+    assert not gates.scan("sample")["checkov"]
+    report["summary"].update(resource_count=1, checkov_version="other")
+    assert not gates.scan("sample")["checkov"]
     row = {"expressions": [{"text": "data.factory.allow", "value": True}]}
     monkeypatch.setattr(gates, "_json", lambda *args: ({"result": [row, row]}, 0))
     assert not gates.authorize({})
+
+    monkeypatch.setattr(gates, "_json", lambda *args: ({"result": [row], "errors": False}, 0))
+    assert not gates.authorize({})
+
+
+def test_repair_pause_exposes_engineering_limit(store):
+    f = Factory(store)
+    run = f.submit(agents.Request(model="fixture"))
+    run.update(code="test", blocked_role="qa")
+    store.configure(1, Limits(repairs=0), "documents/build/engineer")
+    with pytest.raises(Conflict, match="Repair limit"):
+        f.repair(run)
+    assert store.allowance(run)["remaining"]["repairs"] == 0
+
+
+def test_malformed_status_types():
+    with pytest.raises(RuntimeError, match="invalid sandbox status"):
+        sandbox.check_exit({"ExitCode": False})
+    with pytest.raises(ValueError, match="invalid Trivy artifact"):
+        gates.trivy_findings({"SchemaVersion": 2.0}, set())
+
+
+def test_checkov_rule_inputs_change_evidence(monkeypatch, tmp_path):
+    mock = tmp_path / "iac" / "Scripts" / "python.exe"
+    mock.parent.mkdir(parents=True)
+    mock.write_text("python")
+    root = tmp_path / "iac" / "Lib" / "site-packages"
+    meta = root / "checkov-1.dist-info"
+    meta.mkdir(parents=True)
+    (meta / "METADATA").write_text("Name: checkov\nVersion: 1\n")
+    (meta / "RECORD").write_text("inventory")
+    checks = root / "checkov" / "kubernetes"
+    checks.mkdir(parents=True)
+    for name in ["version.py", "main.py"]:
+        (checks.parent / name).write_text("identity")
+    check = checks / "rule.py"
+    check.write_text("original")
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "trivy.db").write_text("fixture")
+    monkeypatch.setattr(gates, "tool", lambda name: [str(mock)])
+    monkeypatch.setattr(gates, "cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(gates, "database", lambda _: "test")
+    evidence = {"trivy": True, "checkov": True, "inputs": gates.environment("candidate")}
+    assert gates.current("candidate", evidence)
+    check.write_text("changed rule")
+    assert not gates.current("candidate", evidence)

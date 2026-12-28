@@ -88,6 +88,13 @@ def _wsb(command: str, sandbox_id: str, *args: str) -> dict:
     return json.loads(result.stdout or b"{}")
 
 
+def check_exit(info):
+    if not isinstance(info, dict) or type(info.get("ExitCode")) is not int:
+        raise RuntimeError("invalid sandbox status")
+    if info["ExitCode"] != 0:
+        raise RuntimeError(f"guest qualification failed ({info['ExitCode']})")
+
+
 def verify(code: str) -> dict:
     """Run one immutable, allowlisted sample. A stopped or failed probe never passes."""
     if code not in {
@@ -121,8 +128,7 @@ def verify(code: str) -> dict:
                 "-c",
                 r"C:\Windows\System32\cmd.exe /d /c C:\payload\python.exe -I -B C:\payload\probe.py > C:\out\log.txt 2>&1",
             )
-            if info.get("ExitCode") != 0:
-                raise RuntimeError(f"guest qualification failed ({info.get('ExitCode')})")
+            check_exit(info)
         finally:
             _wsb("stop", sandbox_id)
         result = output / "result.json"

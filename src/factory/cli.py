@@ -6,12 +6,11 @@ import os
 import shutil
 import socket
 import sys
-from pathlib import Path
 
 import httpx
 
 from .agents import DEFAULT_REQUEST, MODELS, MODES, Request
-from .gates import tool
+from .gates import cache_dir, tool
 from .store import Conflict, Limits, Store
 
 
@@ -68,9 +67,7 @@ def doctor():
         "wsb_cli": os.name == "nt" and bool(shutil.which("wsb.exe")),
         "git": bool(shutil.which("git")),
         "tools": {name: bool(shutil.which(tool(name)[0])) for name in ("checkov", "opa", "trivy")},
-        "trivy_db": (
-            Path(os.getenv("FACTORY_TRIVY_CACHE", ".local/trivy-cache")) / "db" / "trivy.db"
-        ).is_file(),
+        "trivy_db": (cache_dir() / "db" / "trivy.db").is_file(),
         "note": "Availability only. The isolated guest and security evidence are checked during build.",
     }
 
