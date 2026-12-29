@@ -1,0 +1,256 @@
+"use strict";
+const byId = id => document.getElementById(id);
+const page = byId("page");
+let person = null, epoch = 0;
+
+function el(tag, text, cls) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (cls) item.className = cls;
+  return item;
+}
+function box(cls, ...children) {
+  const div = el("div", undefined, cls);
+  div.append(...children);
+  return div;
+}
+const heading = title => el("h1", title);
+const title = value => el("h2", value);
+const hint = text => el("p", text);
+const badge = (text, warn=false) => el("span", text, warn ? "pill warn" : "pill");
+const stat = (label, value) => box("stat", el("small", label), el("strong", value));
+const date = seconds => new Date(seconds * 1000).toLocaleString();
+function report(e) {
+  byId("error").textContent = e.message;
+  byId("error").hidden = false;
+}
+function button(label, action, cls="") {
+  const b = el("button", label, cls);
+  b.type = "button";
+  b.onclick = async () => {
+    b.disabled = true;
+    byId("error").hidden = true;
+    try { await action(); } catch (e) { report(e); }
+    finally { b.disabled = false; }
+  };
+  return b;
+}
+function field(label, value="", type="text") {
+  const wrap = el("label", label);
+  const input = el(type==="textarea" ? "textarea" : "input");
+  if (type!=="textarea") input.type=type;
+  input.value=value;
+  wrap.append(input);
+  return [wrap, input];
+}
+function details(name, body, open=false) {
+  const fold = el("details");
+  fold.open=open;
+  fold.append(el("summary", name), el("pre",body));
+  return fold;
+}
+async function api(path, body) {
+  const options = {headers:{"X-Factory":"local","Content-Type":"application/json"}};
+  if (body !== undefined) Object.assign(options,{method:"POST",body:JSON.stringify(body)});
+  const response = await fetch("/api/"+path, options);
+  if (response.status===401) { login(); throw Error("Session expired. Sign in again."); }
+  const data = await response.json();
+  if (!response.ok) throw Error(typeof data.detail==="string" ? data.detail : "Check the submitted values.");
+  return data;
+}
+
+function login() {
+  person = null;
+  epoch++;
+  byId("nav").replaceChildren();
+  byId("user").replaceChildren();
+  const [a, name]=field("Account name","operator");
+  const [b, code]=field("Single-use code","","password");
+  const signIn=button("Sign in",async()=>{
+    const entered=code.value.trim();
+    code.value="";
+    enter(await api("session",{name:name.value.trim(),code:entered}));
+  });
+  code.onkeydown=e=>{ if(e.key==="Enter") signIn.click(); };
+  page.replaceChildren(box("login",heading("Welcome back"),
+    hint("Use your private invitation to open the workspace."),
+    box("card",a,b,signIn),
+    box("card",title("Local operator"),hint("Run the following in the project terminal to get a fresh code."),el("code","factory login"))));
+}
+function enter(user){
+  person=user;
+  byId("error").hidden=true;
+  const items=user.role==="operator"
+    ? [["Operations",operations],["New request",newRun],["Budgets",budgets],["Guest access",guests],["Demo replay",replay]]
+    : [["Demo replay",replay]];
+  byId("nav").replaceChildren(...items.map(([label,action])=>button(label,async()=>{
+    for(const node of byId("nav").children) node.classList.toggle("current",node.textContent===label);
+    await action();
+  })));
+  byId("user").replaceChildren(button("Sign out",async()=>{ await api("logout",{}); login(); }));
+  byId("nav").firstChild.click();
+}
+async function operations(){
+  const v=++epoch, rows=await api("runs");
+  if(v!==epoch)return;
+  page.replaceChildren(box("row",heading("Factory operations"),button("New request  +",newRun)),
+    hint("Local work queue · most recent 100 requests"),
+    box("stats",stat("Runs",rows.length),stat("Decisions",rows.filter(r=>["spec","plan"].includes(r.phase)).length),
+        stat("Review ready",rows.filter(r=>r.phase==="review_ready").length)),title("Recent work"));
+  const list=box("list");
+  if (!rows.length) list.append(box("row",hint("No requests yet. Start a synthetic document export or watch the demo.")));
+  for (const r of rows){
+    const b=button("",()=>detail(r.id),"row");
+    b.append(box("",el("strong",r.project),el("span",r.id.slice(0,10)+"  ·  "+date(r.updated),"sub")),
+      badge(r.phase.replaceAll("_"," "),r.phase==="paused"));
+    list.append(b);
+  }
+  page.append(list);
+}
+async function newRun(){
+  epoch++;
+  const [projectBox,project]=field("Project","documents");
+  const [requestBox,request]=field("What do you want to build?",
+    "Export only completed document jobs for the signed-in tenant as CSV.","textarea");
+  const model=el("select");
+  for(const name of (await api("catalog")).models) model.append(el("option",name));
+  const label=el("label","Local model · fixture uses scripted responses");
+  label.append(model);
+  const start=button("Draft specification",async()=>{
+    const r=await api("runs",{project:project.value,request:request.value,model:model.value});
+    await work(r.id);
+  });
+  page.replaceChildren(heading("New request"),hint("The local build targets the synthetic document service. Other requests stop at planning."),
+      box("card",projectBox,requestBox,label,start));
+}
+async function work(id){
+  const v=++epoch;
+  const pending=api("runs/"+id+"/work",{});
+  const refresh=async()=>{
+    const run=await api("runs/"+id);
+    if(v!==epoch)return;
+    page.replaceChildren(heading("Working locally"),hint("This can take a minute. Progress is checkpointed after each step."),
+      box("card",title(run.project),badge(run.model),el("pre",run.history.map(x=>x.kind).join("\n"))));
+  };
+  const timer=setInterval(()=>refresh().catch(report),2000);
+  try {await refresh();await pending;}
+  finally {clearInterval(timer);if(v===epoch)await detail(id);}
+}
+async function detail(id){
+  const v=++epoch,path="runs/"+id,r=await api(path);
+  if(v!==epoch)return;
+  const state=r.phase;
+  page.replaceChildren(box("row",heading(r.project),button("All runs",operations,"secondary")),
+    hint(r.request),box("row",badge(state.replaceAll("_"," "),state==="paused"),el("code",r.model+"  /  "+id)),
+    box("stats",stat("Agent calls",r.roles.length),stat("Tokens",r.tokens),stat("Repairs",r.repairs)));
+  if(r.error)page.append(box("card",title(state==="waiting"?"Waiting for capacity":"Run paused"),hint(r.error)));
+  page.append(details("Remaining allowance · "+r.allowance.scope, "Active time used "+(r.active_ms/1000).toFixed(2)+" s\n"+JSON.stringify(r.allowance.remaining,null,2)));
+  const docs=box("card",title("Work item"));
+  for(const [name,body] of Object.entries(r.documents))docs.append(details(name+".md",body,name===state));
+  if (r.revision) docs.append(details("Decision revision",r.revision));
+  if ((state==="spec" && r.mode!=="specify") || (state==="plan" && r.compatible && ["build","end-to-end"].includes(r.mode))){
+    docs.append(hint("Approval applies to this local "+state+" revision. Changes require a new decision."),
+      button(state==="spec"?"Approve spec and plan next":"Approve plan and build locally",async()=>{
+        await api(path+"/approve",{revision:r.revision});
+        await work(id);
+      }));
+  }
+  if (state==="spec" || state==="plan"){
+    const [label,answer]=field("Clarify your request","","textarea");
+    const revision=el("details");
+    revision.append(el("summary","Answer a question or revise scope"),hint(r.question),label,
+      hint("A new draft replaces this one. You will review the specification again."),
+      button("Create revised draft",async()=>{
+        const row=await api(path+"/revise",{revision:r.revision,answer:answer.value});
+        await work(row.id);
+      },"secondary"));
+    docs.append(revision);
+  }
+  if(r.replacement)docs.append(button("View replacement draft",()=>detail(r.replacement),"secondary"));
+  if(r.resumable) docs.append(button("Resume run",()=>work(id)));
+  if(state==="plan"&&!r.compatible)docs.append(hint("Outside the export sample. This request stops at planning."));
+  page.append(docs);
+  if (r.git)page.append(box("card",title("Review evidence"),details("Local change",r.git.patch,true),
+    details("Verification",JSON.stringify({commit:r.git.head,negative:r.negative,candidate:r.proof,scans:r.scans,policy:r.policy},null,2),true)));
+  const roles=box("card",title("Agent handoffs"));
+  for(const item of r.roles) roles.append(details(item.role+" · "+item.ms+" ms",item.summary));
+  page.append(roles);
+  const memory=box("card",title("Project memory"),hint(r.boundary));
+  if (r.approvals.spec && state!=="superseded") memory.append(button("Record approved rule",async()=>{
+    await api(path+"/remember",{revision:r.approvals.spec});
+    await detail(id);
+  },"secondary"));
+  const rules=await api("memory/"+encodeURIComponent(r.project));
+  if(v!==epoch)return;
+  for (const rule of rules) memory.append(box("row",el("code","Source "+rule.source),
+    button("Retire",async()=>{await api("retire/"+rule.id,{}); await detail(id);},"secondary")));
+  page.append(memory);
+}
+async function budgets(scope=""){
+  const query="?scope="+encodeURIComponent(scope);
+  const v=++epoch,data=await api("limits"+query);
+  const [scopeBox,profile]=field("Profile path · leave empty for all projects",scope);
+  const [why,reason]=field("Reason for this change","Local operator change");
+  if(v!==epoch)return;
+  const inputs={}, fields=box("cols");
+  for(const [key,value] of Object.entries(data.limits)){
+    const [label,input]=field(key.replaceAll("_"," "),value,"number");
+    input.disabled=key==="external_usd";
+    inputs[key]=input; fields.append(label);
+  }
+  const confirm=box("actions");
+  const preview=button("Preview limits",async()=>{
+    const limits=Object.fromEntries(Object.entries(inputs).map(([k,node])=>[k,Number(node.value)]));
+    const body={version:data.version,scope,limits,reason:reason.value};
+    const overview=await api("limits/preview",body);
+    confirm.replaceChildren(title("Effective limits and affected runs"),el("pre",JSON.stringify(overview,null,2)),
+      button("Apply this revision",async()=>{await api("limits",body);await budgets(scope);}));
+  });
+  const actions=box("actions",preview);
+  const [versionBox,version]=field("Restore version",data.version-1,"number");
+  if(data.version>1)actions.append(versionBox,button("Preview saved version",async()=>{
+    const last=await api("limits"+query+"&version="+Number(version.value));
+    for(const [key,node] of Object.entries(inputs))node.value=last.limits[key];
+    preview.click();
+  },"secondary"));
+  fields.oninput=reason.oninput=()=>confirm.replaceChildren();
+  profile.oninput=()=>{confirm.replaceChildren();preview.disabled=profile.value.trim()!==scope;};
+  page.replaceChildren(heading("Budgets"),hint("Local profile · version "+data.version+" · changes apply at the next reservation or checkpoint."),
+    box("card",scopeBox,hint("Example paths include documents, documents/build and documents/build/qa."),
+      button("Load profile",()=>budgets(profile.value.trim()),"secondary")),
+    box("card",title(scope||"All local projects"),fields,why,actions,confirm));
+}
+async function guests(){
+  const v=++epoch,rows=await api("guests");
+  if(v!==epoch)return;
+  const [n,name]=field("Visitor name"),[h,hours]=field("Viewing window in hours",24,"number");
+  const result=box("");
+  page.replaceChildren(heading("Guest access"),hint("Visitors can view only the synthetic replay. Send the one-time code privately."),
+    box("card",box("cols",n,h),button("Create invitation",async()=>{
+      const expires=Math.floor(Date.now()/1000)+3600*Number(hours.value);
+      if(!window.confirm("Invite "+name.value+" to view the replay until "+date(expires)+"?"))return;
+      const invite=await api("guests",{name:name.value,hours:Number(hours.value),expires});
+      result.replaceChildren(el("pre",invite.name+"\n"+invite.code+"\nRedeem before "+date(invite.redeem_until)),
+         button("Hide code and refresh",guests,"secondary"));
+    }),result));
+  for(const r of rows)page.append(box("card row",box("",title(r.name),hint("Expires "+date(r.expires))),
+     r.revoked?badge("Revoked",true):button("Revoke",async()=>{await api("guests/"+r.id+"/revoke",{});await guests();},"secondary")));
+}
+async function replay(step=0){
+  const v=++epoch,data=await api("replay");
+  if(v!==epoch)return;
+  const progress=el("progress");
+  progress.max=data.steps.length;progress.value=step+1;
+  const [label,body]=data.steps[step];
+  page.replaceChildren(heading("Document export"),hint("Synthetic replay · no live agents or cloud services"),
+    box("hero",el("small","Step "+(step+1)+" of "+data.steps.length),title(label),hint(body)),
+    progress,box("actions",button("Start over",()=>replay(),"secondary"),
+    button(step===data.steps.length-1?"Replay":"Next step",()=>replay((step+1)%data.steps.length))));
+}
+api("session").then(enter).catch(()=>login());
+setInterval(async()=>{
+  if(person){
+    try{const now=await api("session");if(now.id!==person?.id)login();}
+    catch{login();}
+  }
+},10000);

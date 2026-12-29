@@ -18,3 +18,17 @@ jobs:
       - name: Test repository safeguards offline
         shell: pwsh
         run: python -I -B -m unittest discover -s checks -v
+
+      - name: Verify the local application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $envRoot = if ($env:FACTORY_VENV) { $env:FACTORY_VENV } else { '.venv' }
+          $python = Join-Path $envRoot 'Scripts/python.exe'
+          if (-not (Test-Path -LiteralPath $python)) {
+            throw 'Prepare the local environment using README.md before running this workflow.'
+          }
+          & $python -m ruff check src tests scripts
+          & $python -m ruff format --check src tests scripts
+          & $python -m pytest -q tests
