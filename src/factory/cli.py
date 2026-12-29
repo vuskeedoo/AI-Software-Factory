@@ -10,13 +10,21 @@ import sys
 import httpx
 
 from .agents import DEFAULT_REQUEST, MODELS, MODES, Request
+from .display_time import readable
 from .gates import cache_dir, tool
 from .store import Conflict, Limits, Store
 
 
 def parser():
     p = argparse.ArgumentParser(prog="factory")
+    p.add_argument("--raw-timestamps", action="store_true", help="Keep machine timestamps in JSON")
     c = p.add_subparsers(dest="command", required=True)
+    c.add_parser("timezone", help="Show or set this factory's display time zone").add_argument(
+        "zone", nargs="?", help="IANA name, for example America/Los_Angeles"
+    )
+    c.add_parser("logs", help="Show operator events or a run's history").add_argument(
+        "id", nargs="?", default="operator"
+    )
     for name in ("init", "doctor", "login"):
         c.add_parser(name)
     start = c.add_parser("start")
@@ -74,6 +82,11 @@ def doctor():
 
 def run(args, store):
     name = args.command
+    if name == "timezone":
+        zone = store.zone() if args.zone is None else store.set_zone(args.zone)
+        return {"timezone": zone.key}
+    if name == "logs":
+        return store.history(args.id)
     if name == "init":
         return {"home": str(store.root), **store.config()}
     if name == "doctor":
@@ -88,11 +101,10 @@ def run(args, store):
             if args.login:
                 if not sys.stdout.isatty():
                     raise Conflict("Use a private interactive terminal for the operator code")
-                print(
-                    "One-time code (15 minutes)",
-                    store.invite("operator", 8, operator=True)["code"],
-                    flush=True,
-                )
+                ticket = readable(store.invite("operator", 8, operator=True), store.zone())
+                print(f"One-time code   {ticket['code']}")
+                print(f"Redeem before   {ticket['redeem_until']}")
+                print(f"Session expires {ticket['expires']}", flush=True)
             else:
                 print(
                     "Use 'factory login' in another terminal to issue an operator code.", flush=True
@@ -159,7 +171,10 @@ def main():
     p = parser()
     args = p.parse_args()
     try:
-        output = run(args, Store())
+        store = Store()
+        output = run(args, store)
+        if output is not None and not args.raw_timestamps:
+            output = readable(output, store.zone())
     except (Conflict, ValueError) as exc:
         p.error(str(exc))
     if output is not None:

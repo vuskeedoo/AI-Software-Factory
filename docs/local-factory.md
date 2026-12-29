@@ -26,6 +26,25 @@ factory memory --project documents
 
 Use the revision printed at each decision. Each `work` resumes the next durable step. The process saves state between agent calls. Excess work enters a durable waiting state. The console polls for capacity every two seconds. With only the CLI open, resume the waiting ID with `factory work <run-id>`. After an abrupt stop, a lease may take ten minutes to expire. Recovery charges the uncertain interval since the last checkpoint, capped at the lease duration. Check the remaining allowance before resuming. Resuming can rerun an interrupted check. No external deployment is supported. Review the generated work item and Git history in `$FACTORY_HOME/runs/<run-id>`. A CLI pause exits with code 2.
 
+## Dates and logs
+
+The factory displays local dates with seconds, a zone label and a UTC offset, for example `2026-12-28 21:01:22 PST (UTC-08:00)`. The default is `America/Los_Angeles`. It switches between PST in winter and PDT in summer. During the fall clock change, the UTC offset distinguishes the two occurrences of the same local time.
+
+Select **Time zone** in the operator console, preview a zone and select **Save time zone**. The CLI uses the same preference, stored in the private factory database. It applies to all projects under that factory home and survives restarts. After a CLI change, refresh open browser tabs. Regenerate Grafana snapshots to pick up changes. A console running the previous version needs a restart after installing the updated dependency lock.
+
+```powershell
+factory timezone
+factory timezone America/New_York
+factory timezone America/Los_Angeles
+factory logs
+factory logs <run-id>
+factory --raw-timestamps status <run-id>
+```
+
+Use an IANA time zone name or UTC. The shortcuts PT, PST and PDT all select Pacific Time with daylight saving. The CLI formats invitation redemption and expiry, run updates, event history, memory expiry and scanner database dates. **Run history** in the console shows timestamped steps. `factory logs` shows operator events including invitation deadlines when recorded. Keep audit output private.
+
+The preference only changes how times appear. Stored audit records, API timestamps, access checks, lease durations and midnight UTC budget resets retain their original meaning. API responses keep timestamp values and supply formatted labels such as `expires_display` alongside them. For scripts, place `--raw-timestamps` before the CLI command to preserve the previous timestamp and event detail formats.
+
 ## Prepare the isolated build
 
 Use a supported Windows host with Windows Sandbox enabled, `wsb.exe`, Git and a standard CPython 3.12 installation. The host stages a disposable standard library and the fixed service, selector and test files. Networking and clipboard are disabled. Input is mapped read-only. The only writable mapping is a temporary result directory. A failed probe blocks review.
