@@ -16,13 +16,17 @@ def new_id():
     return secrets.token_hex(12)
 
 
+def viewing_deadline(now: int, hours: int) -> int:
+    return now + 3600 * hours
+
+
 class Access:
     def invite(self, name, hours=24, *, operator=False, expires=None):
         if not name.strip() or len(name) > 64 or not 1 <= hours <= 168:
             raise Conflict("Specify a guest and a window of 1–168 hours")
         now = int(time.time())
         redeem_until = now + 900
-        end = now + 3600 * hours
+        end = viewing_deadline(now, hours)
         if expires is not None:
             if not end - 300 <= expires <= end:
                 raise Conflict("Refresh the viewing window before confirming")

@@ -8,11 +8,6 @@ from factory.flow import Factory
 from factory.store import Conflict, Limits, Store, fingerprint
 
 
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path)
-
-
 def start(f, **extra):
     return f.work(f.submit(agents.Request(model="fixture", **extra))["id"])
 

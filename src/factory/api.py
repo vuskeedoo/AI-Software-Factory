@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .access import viewing_deadline
 from .agents import DEFAULT_MODEL, MODELS
 from .agents import Request as Work
 from .display_time import readable, stamp, time_zone, zones
@@ -188,7 +189,7 @@ def app_for(store: Store):
     @app.post("/api/timezone/preview", dependencies=guard)
     def preview_time(data: TimePreview):
         zone = time_zone(data.timezone) if data.timezone else store.zone()
-        at = int(time.time()) + data.hours * 3600
+        at = viewing_deadline(int(time.time()), data.hours)
         return {"at": at, "display": stamp(at, zone)}
 
     @app.post("/api/timezone", dependencies=guard)

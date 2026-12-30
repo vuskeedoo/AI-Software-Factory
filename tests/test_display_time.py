@@ -3,9 +3,7 @@ import sys
 from datetime import datetime
 
 import pytest
-from fastapi.testclient import TestClient
 
-from factory.api import app_for
 from factory.cli import main
 from factory.display_time import PACIFIC, readable, stamp, time_zone
 from factory.observability import export
@@ -69,6 +67,7 @@ def test_legacy_event_and_scanner_dates_are_formatted_on_read():
     shown = readable(data, time_zone(PACIFIC))
     assert shown["detail"]["expires"] == "1969-12-31 16:00:00 PST (UTC-08:00)"
     assert shown["scans"]["trivy_db"] == "2026-07-08 20:04:05 PDT (UTC-07:00)"
+    assert data["scans"]["trivy_db"] == "2026-07-09T03:04:05.12345678Z"
     assert shown["active_ms"] == 1234 and data["detail"] == '{"expires":0}'
     assert readable({"trivy_db": True}, time_zone("UTC"))["trivy_db"] is True
 
@@ -108,65 +107,51 @@ def test_run_logs_memory_and_grafana_follow_preference(cli, tmp_path):
     assert events[0]["ts"] in panel["targets"][0]["csvContent"]
 
 
-def test_only_operator_can_update_shared_preference(tmp_path, cli):
-    store = Store(tmp_path)
+def test_only_operator_can_update_shared_preference(store, client, sign_in, cli):
     path = "/api/timezone"
-
-    def login(name, is_owner):
-        invite = store.invite(name, operator=is_owner)
-        return client.post("/api/session", json={"name": name, "code": invite["code"]}).json()
-
-    with TestClient(
-        app_for(store), base_url="http://127.0.0.1", headers={"X-Factory": "local"}
-    ) as client:
-        assert client.get(path).status_code == 401
-        visitor = login("Visitor", False)
-        assert "timezone" not in visitor
-        assert client.get(path).status_code == 403
-        assert client.post(path, json={"timezone": "UTC"}).status_code == 403
-        assert client.post(path + "/preview", json={}).status_code == 403
-        store.revoke(visitor["id"])
-        assert client.get(path).status_code == 401
-        assert client.post(path, json={"timezone": "UTC"}).status_code == 401
-        assert client.post(path + "/preview", json={}).status_code == 401
-        assert store.zone().key == PACIFIC
-        assert login("Owner", True)["timezone"] == PACIFIC
-        assert PACIFIC in client.get(path).json()["choices"]
-        for bad in ("../GMT", "Outside/Missing", "   "):
-            assert client.post(path, json={"timezone": bad}).status_code == 409
-        assert cli("timezone") == {"timezone": PACIFIC}
-        changed = client.post(path, json={"timezone": "America/New_York"})
-        assert changed.json() == cli("timezone") == {"timezone": "America/New_York"}
-        assert client.get("/api/session").json()["timezone"] == "America/New_York"
-        assert isinstance(client.get("/api/guests").json()[0]["expires"], int)
-        cli("timezone", "UTC")
-        assert client.get(path).json()["timezone"] == "UTC"
-        assert store.history("operator")[-1]["kind"] == "time zone changed"
+    assert client.get(path).status_code == 401
+    visitor = sign_in(store.invite("Visitor")).json()
+    assert "timezone" not in visitor
+    assert client.get(path).status_code == 403
+    assert client.post(path, json={"timezone": "UTC"}).status_code == 403
+    assert client.post(path + "/preview", json={}).status_code == 403
+    store.revoke(visitor["id"])
+    assert client.get(path).status_code == 401
+    assert client.post(path, json={"timezone": "UTC"}).status_code == 401
+    assert client.post(path + "/preview", json={}).status_code == 401
+    assert store.zone().key == PACIFIC
+    assert sign_in(store.invite("Owner", operator=True)).json()["timezone"] == PACIFIC
+    assert PACIFIC in client.get(path).json()["choices"]
+    for bad in ("../GMT", "Outside/Missing", "   "):
+        assert client.post(path, json={"timezone": bad}).status_code == 409
+    assert cli("timezone") == {"timezone": PACIFIC}
+    changed = client.post(path, json={"timezone": "America/New_York"})
+    assert changed.json() == cli("timezone") == {"timezone": "America/New_York"}
+    assert client.get("/api/session").json()["timezone"] == "America/New_York"
+    assert isinstance(client.get("/api/guests").json()[0]["expires"], int)
+    cli("timezone", "UTC")
+    assert client.get(path).json()["timezone"] == "UTC"
+    assert store.history("operator")[-1]["kind"] == "time zone changed"
 
 
-def test_console_display_labels_use_server_time_zone(cli, tmp_path):
-    store = Store(tmp_path)
-    ticket = store.invite("owner", operator=True)
-    with TestClient(
-        app_for(store), base_url="http://127.0.0.1", headers={"X-Factory": "local"}
-    ) as client:
-        client.post("/api/session", json={"name": ticket["name"], "code": ticket["code"]})
-        zone = "America/Havana"
-        preview = client.post("/api/timezone/preview", json={"timezone": zone}).json()
-        assert preview["display"] == stamp(preview["at"], time_zone(zone))
-        assert store.zone().key == PACIFIC
-        cli("timezone", zone)
-        future = client.post("/api/timezone/preview", json={"hours": 2}).json()
-        guest = client.post(
-            "/api/guests", json={"name": "Alex", "hours": 2, "expires": future["at"]}
-        ).json()
-        assert guest["expires_display"] == future["display"]
-        row = cli("guest", "list")[0]
-        for key in ("expires", "redeem_until"):
-            assert type(guest[key]) is int
-            assert row[key] == guest[key + "_display"]
-        rid = cli("build", "--model", "fixture")["id"]
-        assert client.get("/api/runs").json()[0]["updated_display"] == cli("status")[0]["updated"]
-        history = client.get("/api/runs/" + rid).json()["history"]
-        assert history[0]["ts_display"] == cli("logs", rid)[0]["ts"]
-        assert type(history[0]["ts"]) is int
+def test_api_display_labels_use_server_time_zone(store, client, sign_in, cli):
+    sign_in(store.invite("owner", operator=True))
+    zone = "America/Havana"
+    preview = client.post("/api/timezone/preview", json={"timezone": zone}).json()
+    assert preview["display"] == stamp(preview["at"], time_zone(zone))
+    assert store.zone().key == PACIFIC
+    cli("timezone", zone)
+    future = client.post("/api/timezone/preview", json={"hours": 2}).json()
+    guest = client.post(
+        "/api/guests", json={"name": "Alex", "hours": 2, "expires": future["at"]}
+    ).json()
+    assert guest["expires_display"] == future["display"]
+    row = cli("guest", "list")[0]
+    for key in ("expires", "redeem_until"):
+        assert type(guest[key]) is int
+        assert row[key] == guest[key + "_display"]
+    rid = cli("build", "--model", "fixture")["id"]
+    assert client.get("/api/runs").json()[0]["updated_display"] == cli("status")[0]["updated"]
+    history = client.get("/api/runs/" + rid).json()["history"]
+    assert history[0]["ts_display"] == cli("logs", rid)[0]["ts"]
+    assert type(history[0]["ts"]) is int
