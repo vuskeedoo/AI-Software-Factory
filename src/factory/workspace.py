@@ -9,6 +9,8 @@ from pathlib import Path
 from .sandbox import ASSETS, selector
 from .store import Conflict, fingerprint
 
+FILTER_ORDERS = (("tenant", "complete"), ("complete", "tenant"))
+
 
 def git_environment():
     safe_env = {

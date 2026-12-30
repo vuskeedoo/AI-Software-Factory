@@ -1,13 +1,17 @@
 """Exercise API contracts without GitHub, clusters, accounts, or real credentials."""
 
 import json
+import sqlite3
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.exc import OperationalError
 
 from factory import delivery_config, deployments
+from factory.api import process_waiting
 from factory.github_app import GitHubApp, GitHubTarget
 from factory.store import Conflict, fingerprint
 
@@ -18,6 +22,33 @@ def permit():
 
 def expired():
     raise Conflict("Approval expired during preflight")
+
+
+def test_poll_recovers_after_sqlite_busy(store, monkeypatch):
+    def busy():
+        exc = sqlite3.OperationalError("busy")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise OperationalError("claim", (), exc)
+
+    worked = []
+    worker = SimpleNamespace(work=worked.append)
+    monkeypatch.setattr(store, "waiting", busy)
+    process_waiting(store, worker)
+    monkeypatch.setattr(store, "waiting", lambda: "next")
+    process_waiting(store, worker)
+    assert worked == ["next"]
+
+
+@pytest.mark.parametrize("malformed", ["false", 1, None])
+def test_untrusted_health_and_unmatched_prior_receipt(malformed):
+    provider = SimpleNamespace(healthy=lambda slot: malformed)
+    slot = deployments.Slot("1", {})
+    with pytest.raises(Conflict, match="health"):
+        deployments.checked_health(provider, slot)
+    for data in ({}, deployments.release("initial", {"document": "synthetic"})):
+        provider.read = lambda data=data: deployments.Slot("2", data, "unrelated")
+        with pytest.raises(Conflict, match="Unknown"):
+            deployments.inspect_slot(provider)
 
 
 @pytest.mark.parametrize(
@@ -91,6 +122,7 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
         return refs[path.removeprefix("repos/demo/application")]
 
     matches = []
+    drift = False
     install = {"total_count": 1, "repositories": [repo]}
 
     def handle(request):
@@ -100,6 +132,8 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
             return httpx.Response(200, json=install)
         assert request.url.path == "/repos/demo/application/pulls"
         if request.method == "GET":
+            if drift:
+                main["commit"]["sha"] = "changed"
             assert dict(request.url.params) == {
                 "head": "demo:factory/test",
                 "state": "all",
@@ -129,6 +163,11 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
             patch.setitem(obj, key, value)
             with pytest.raises(Conflict):
                 app.open(pr, guard=permit)
+    drift = True
+    with pytest.raises(Conflict, match="exact reviewed branch"):
+        app.open(pr, guard=permit)
+    drift = False
+    main["commit"]["sha"] = pr["base"]
     with pytest.raises(Conflict, match="expired"):
         app.open(pr, guard=expired)
     assert not matches
@@ -142,7 +181,12 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
     with pytest.raises(Conflict, match="closed"):
         app.open(pr, guard=permit)
     main["commit"]["sha"] = sha
-    item.update(merged=True, merged_at="2026-01-01T00:00:00Z", merge_commit_sha=sha)
+    item.update(
+        merged=True,
+        merged_at="2026-01-01T00:00:00Z",
+        merge_commit_sha=sha,
+        merged_by={"id": 8, "login": "maintainer", "type": "User"},
+    )
     assert app.confirm(pr) == sha
     for obj, key, value in [
         (commit, "parents", [{"sha": pr["head"]}]),
@@ -153,6 +197,8 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
         (approval, "commit_id", pr["base"]),
         (approval, "submitted_at", "2026-01-02T00:00:00Z"),
         (approval["user"], "type", "Bot"),
+        (item["merged_by"], "type", "Bot"),
+        (item, "merged_by", None),
         (refs, "/pulls/7/reviews?per_page=100", []),
     ]:
         with monkeypatch.context() as patch:
@@ -171,7 +217,8 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
         else "/accounts/test-dev/projects/documents/release"
     )
     files = {"sample": "bounded"}
-    desired = {"operation": "new", "files": files, "artifact": fingerprint(files)}
+    key = "a" * 64
+    desired = {"operation": key, "files": files, "artifact": fingerprint(files)}
     old = {**desired, "operation": "old"}
     state = [old]
     receipts = ["old"]
@@ -212,7 +259,7 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
         else:
             assert request.method == "PUT" and request.headers["If-Match"] == '"' + version + '"'
             assert request.headers["Idempotency-Key"] == (
-                "new" if current == old else "new-rollback"
+                key if current == old else key + "-rollback"
             )
             state.append(body["release"])
             receipts.append(request.headers["Idempotency-Key"])
@@ -240,7 +287,7 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
         report["stale"] = False
         outcome = deployments.reconcile(provider, pending, desired, guard=expired)
         if failure:
-            assert outcome == "rollback_required" and pending["failed"]["operation"] == "new"
+            assert outcome == "rollback_required" and pending["failed"]["operation"] == key
             # An interruption followed by a green report must never revive a failed release.
             failure = False
             outcome = deployments.reconcile(provider, pending, desired, guard=permit)

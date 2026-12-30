@@ -53,13 +53,10 @@ def artifact_files(run):
     return {**workspace.seed(), "selector.py": run["code"]}
 
 
-def review_snapshot(run):
-    """Bind dashboard controls to the evidence rendered by a separate detail request."""
+def review_evidence(run):
     fields = (
         "id",
         "project",
-        "phase",
-        "delivery",
         "model",
         "approvals",
         "git",
@@ -67,9 +64,13 @@ def review_snapshot(run):
         "negative",
         "policy",
         "scans",
-        "code",
     )
     return fingerprint({name: run.get(name) for name in fields})
+
+
+def review_snapshot(run):
+    """Bind dashboard controls to the evidence rendered by a separate detail request."""
+    return fingerprint([review_evidence(run), run["phase"], run.get("delivery"), run.get("code")])
 
 
 def next_actions(run, settings):
@@ -125,7 +126,7 @@ def request_changes(sql, run, reason):
 
 
 def other_filter(run):
-    for first, second in (("tenant", "complete"), ("complete", "tenant")):
+    for first, second in workspace.FILTER_ORDERS:
         if run["code"] == sandbox.selector([first, second]):
             return second
     raise Conflict("Expected the verified tenant and completion filters")
@@ -187,23 +188,12 @@ class Delivery:
             source = repository.Repository.resolve(self.store, run, settings.application).identity()
         else:
             source = record["source"]
-        artifact = fingerprint(artifact_files(run))
-        evidence = {
-            key: run[key]
-            for key in (
-                "git",
-                "approvals",
-                "proof",
-                "negative",
-                "policy",
-                "scans",
-                "model",
-                "project",
-                "id",
-            )
-        }
+        restoring = "failed" in record.get("pending", {})
+        artifact = record["artifact"] if restoring else fingerprint(artifact_files(run))
+        evidence = review_evidence(run)
+        policy = config.policy_id()
         binding = fingerprint(
-            [artifact, evidence, source, settings.model_dump(mode="json"), config.policy_id()]
+            [artifact, evidence, source, settings.model_dump(mode="json"), policy]
         )
         if record.get("binding", binding) != binding:
             raise Conflict(
@@ -221,17 +211,18 @@ class Delivery:
             "artifact": artifact,
             "source": source,
             "binding": binding,
+            "policy": policy,
             "expires": expires,
             "github": settings.github.repository if settings.github else None,
             "destinations": settings.model_dump()["destinations"],
-            "change_first": other_filter(run),
+            "change_first": other_filter(run) if "changes" in actions else None,
             "reconcile": bool(record.get("pending")),
             "previous": previous,
         }
 
     def view(self, rid):
         try:
-            with self.store.tx() as sql:
+            with self.store.read_only() as sql:
                 config.check_operator(sql)
                 run = self.store.read(sql, rid)
                 view = self._view(sql, run, config.load_profile(self.store, run["project"]))
@@ -257,14 +248,20 @@ class Delivery:
                 view = self._view(sql, run, settings)
                 if decision.revision != view["actions"].get(action):
                     raise Conflict("Stale or invalid action. Refresh the review.")
-                validate_candidate(self.store, sql, run)
+                restoring = "failed" in run.get("delivery", {}).get("pending", {})
+                if not restoring:
+                    validate_candidate(self.store, sql, run)
                 provider = settings.destinations.get(action)
                 kind = (
                     provider.provider
                     if provider
                     else ("github" if action in REMOTE_PR else "local")
                 )
-                config.authorize(run, action, kind)
+                config.authorize(run, "rollback" if restoring else action, kind)
+                if view["policy"] != config.policy_id() or settings != config.load_profile(
+                    self.store, run["project"]
+                ):
+                    raise Conflict("Policy or destination changed during authorization")
                 config.check_operator(sql)
                 if time.time() >= view["expires"]:
                     raise Conflict("Review expired. Refresh the decision.")
@@ -278,6 +275,7 @@ class Delivery:
                         "head": run["git"]["head"],
                         "artifact": view["artifact"],
                         "binding": view["binding"],
+                        "policy": view["policy"],
                         "source": view["source"],
                         "github": view["github"],
                         "destinations": view["destinations"],
@@ -325,7 +323,7 @@ class Delivery:
                 "revision": decision.revision,
                 "expires": view["expires"],
                 "before": view["previous"],
-                "policy": config.policy_id(),
+                "policy": view["policy"],
             }
 
     def _finish(self, rid, revision):
@@ -339,15 +337,28 @@ class Delivery:
                 raise Conflict("This operation has already completed")
             settings = config.load_profile(self.store, run["project"])
             self._view(sql, run, settings)
-            validate_candidate(self.store, sql, run)
+            if "failed" in pending:
+                dest = settings.destinations[pending["action"]]
+                config.authorize(run, "rollback", dest.provider)
+            else:
+                validate_candidate(self.store, sql, run)
 
             def guard():
+                if "failed" not in pending:
+                    if action in {"approve", "merge", "publish"}:
+                        current = repository.Repository.resolve(
+                            self.store, run, settings.application
+                        )
+                        if current.identity() != record["source"]:
+                            raise Conflict("Application source changed during preflight")
+                    validate_candidate(self.store, sql, run)
                 if (
                     settings != config.load_profile(self.store, run["project"])
                     or pending["policy"] != config.policy_id()
                 ):
                     raise Conflict("Delivery configuration changed during preflight")
-                self.store.check_sources(sql, run)
+                if "failed" not in pending:
+                    self.store.check_sources(sql, run)
                 config.check_operator(sql)
                 if "failed" not in pending and time.time() >= pending["expires"]:
                     raise Conflict("Delivery approval expired. Inspect the destination and retry.")
@@ -383,27 +394,46 @@ class Delivery:
 
     def _deploy(self, sql, run, settings, pending, guard):
         record = run["delivery"]
-        repository.verify_export(self.store, record["pr"], run["code"], merged=not settings.github)
         stage = pending["action"]
         dest = settings.destinations[stage]
-        files = artifact_files(run)
-        if record["artifact"] != fingerprint(files):
-            raise Conflict("Artifact has changed")
-        for earlier in [] if "failed" in pending else record["receipts"]:
+        if "failed" in pending:
+            # Rollback uses only the durable slots and the pinned provider. No new release is built.
+            release = pending["failed"]["release"]
+            if (
+                release["artifact"] != record["artifact"]
+                or release["operation"] != pending["revision"]
+            ):
+                raise Conflict("Rollback does not match the failed operation")
+        else:
+            repository.verify_export(
+                self.store, record["pr"], run["code"], state="open" if settings.github else "merged"
+            )
+            release = deployments.release(pending["revision"], artifact_files(run))
+            if record["artifact"] != release["artifact"]:
+                raise Conflict("Artifact has changed")
+            self._check_previous(sql, run, settings, release["files"])
+        provider = self.provider(sql, run, dest)
+        result = deployments.reconcile(provider, pending, release, guard=guard)
+        if result == "rollback_required":
+            return result
+        self._receipt(run, pending, dest, result)
+
+    def _check_previous(self, sql, run, settings, files):
+        for earlier in run["delivery"]["receipts"]:
             previous = self.provider(sql, run, settings.destinations[earlier["stage"]])
             actual = deployments.inspect_slot(previous)
             if (
                 actual.release != deployments.release(earlier["operation"], files)
                 or actual.operation != earlier["operation"]
-                or not previous.healthy(actual)
+                or not deployments.checked_health(previous, actual)
                 or deployments.inspect_slot(previous) != actual
             ):
                 raise Conflict("Previously verified deployment changed or became unhealthy")
-        provider = self.provider(sql, run, dest)
-        release = deployments.release(pending["revision"], files)
-        result = deployments.reconcile(provider, pending, release, guard=guard)
-        if result == "rollback_required":
-            return result
+
+    @staticmethod
+    def _receipt(run, pending, dest, result):
+        record = run["delivery"]
+        stage = pending["action"]
         record["receipts"].append(
             {
                 **dest.model_dump(),

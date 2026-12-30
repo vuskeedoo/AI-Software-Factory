@@ -55,6 +55,12 @@ class Store(Budgets, Access):
             sql("INSERT OR IGNORE INTO budgets VALUES (1,?)", (Limits().model_dump_json(),))
 
     @contextmanager
+    def read_only(self):
+        with self.engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA query_only=ON")
+            yield conn.exec_driver_sql
+
+    @contextmanager
     def tx(self):
         with self.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -145,7 +151,7 @@ class Store(Budgets, Access):
         }
 
     def waiting(self):
-        with self.tx() as sql:
+        with self.read_only() as sql:
             now = int(time.time())
             if sql("SELECT 1 FROM usage WHERE busy_until>? LIMIT 1", (now,)).scalar():
                 return None

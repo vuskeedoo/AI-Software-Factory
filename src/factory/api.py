@@ -1,6 +1,7 @@
 """Loopback-only console, with separately scoped synthetic playback."""
 
 import asyncio
+import sqlite3
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -9,6 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import OperationalError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .access import viewing_deadline
@@ -77,15 +79,28 @@ def operator(person=signed_in):
     return person
 
 
+def process_waiting(store, factory):
+    try:
+        rid = store.waiting()
+        if rid:
+            factory.work(rid)
+    except Conflict:
+        return
+    except OperationalError as exc:
+        # A long operation may still own SQLite's writer slot. Try again next poll.
+        if getattr(exc.orig, "sqlite_errorcode", None) not in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        ):
+            raise
+
+
 def app_for(store: Store, *, providers=None):
     async def serve_waiting():
         actor.set("queue-worker")
         while True:
             await asyncio.sleep(2)
-            rid = await asyncio.to_thread(store.waiting)
-            if rid:
-                with suppress(Conflict):
-                    await asyncio.to_thread(factory.work, rid)
+            await asyncio.to_thread(process_waiting, store, factory)
 
     @asynccontextmanager
     async def lifespan(_):

@@ -125,17 +125,17 @@ class Repository:
         return pr
 
 
-def verify_export(store, pr, code, *, merged=False):
+def verify_export(store, pr, code, *, state="open"):
     key = pr["branch"].removeprefix("factory/")
     if not re.fullmatch("[a-f0-9]{24}-[a-f0-9]{16}", key):
         raise Conflict("Invalid delivery branch")
     root = store.root / "exports" / (key + ".git")
     head, base, path = pr["head"], pr["base"], pr["path"]
+    allowed = {"open": {base}, "merging": {base, head}, "merged": {head}}[state]
     if (
         root.resolve() != root.absolute()
         or oid(root, "rev-parse", "refs/heads/" + pr["branch"]) != head
-        or oid(root, "rev-parse", "refs/heads/main")
-        not in ({base, head} if merged is None else {head if merged else base})
+        or oid(root, "rev-parse", "refs/heads/main") not in allowed
         or oid(root, "rev-parse", head + "^{tree}") != pr["tree"]
         or git(root, "show", "-s", "--format=%P", head).decode().strip() != base
         or git(root, "diff-tree", "--no-commit-id", "--name-only", "-r", base, head)
@@ -148,8 +148,8 @@ def verify_export(store, pr, code, *, merged=False):
 
 def merge_local(store, pr, code, *, guard):
     # A crash can leave the private ref updated before the SQLite receipt is durable.
-    root = verify_export(store, pr, code, merged=None)
+    root = verify_export(store, pr, code, state="merging")
     if oid(root, "rev-parse", "refs/heads/main") != pr["head"]:
         guard()
         git(root, "update-ref", "refs/heads/main", pr["head"], pr["base"])
-    verify_export(store, pr, code, merged=True)
+    verify_export(store, pr, code, state="merged")

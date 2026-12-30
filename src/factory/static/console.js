@@ -283,7 +283,8 @@ function deliveryPanel(panel,r,view){
   const labels={approve:"Approve",changes:"Request changes",reject:"Reject",merge:"Merge local PR",
     dev:"Deploy to dev",stage:"Promote to stage",prod:"Promote to prod",lesson:"Save lesson"};
   const latest=record.decisions?.at(-1);
-  const source=view.source || latest?.source, target=view.github || latest?.github || "Private local mirror";
+  const source=view.source || latest?.source;
+  const target=(Object.hasOwn(view,"github") ? view.github : latest?.github) || "Private local mirror";
   const destinations=view.destinations || latest?.destinations || {};
   if(source)panel.append(hint(target+" · "+source.path),el("code","Base "+source.base+"\nArtifact "+(view.artifact || latest.artifact)));
   if(pr)panel.append(details(pr.number?"GitHub PR #"+pr.number:"Application branch",pr.branch+"\nHead "+pr.head+(pr.merged?"\nMerged "+pr.merged:""),true));
@@ -313,7 +314,7 @@ function deliveryPanel(panel,r,view){
   }
   const [noteBox,note]=field("Review note · required for changes or rejection","","textarea");
   note.maxLength=500;
-  if(view.actions.approve)panel.append(hint("Approval prepares the selector change in a private Git copy. Request changes to check "+
+  if(view.actions.changes)panel.append(hint("Approval prepares the selector change in a private Git copy. Request changes to check "+
     (view.change_first==="complete"?"completion":"tenant")+" first and repeat verification. Start a new request for other changes."),noteBox);
   panel.append(hint("Decision expires "+date(view,"expires")));
   const actions=box("actions"),message=hint("");

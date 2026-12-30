@@ -180,6 +180,16 @@ def test_resume_after_local_ref_update_via_cli(store, candidate, monkeypatch):
     deadline = command()["expires"]
     with monkeypatch.context() as patch:
 
+        def stale_scan(*args, **kwargs):
+            patch.setattr(gates, "current", lambda *_: False)
+            merge(*args, **kwargs)
+
+        patch.setattr(repository, "merge_local", stale_scan)
+        with pytest.raises(Conflict, match="Verification expired"):
+            command("merge", original)
+    original = command()["actions"]["merge"]
+    with monkeypatch.context() as patch:
+
         def slow_preflight(*args, **kwargs):
             patch.setattr(delivery, "time", SimpleNamespace(time=lambda: deadline))
             merge(*args, **kwargs)
@@ -207,7 +217,8 @@ def test_resume_after_local_ref_update_via_cli(store, candidate, monkeypatch):
     pr = result["delivery"]["pr"]
     assert pr["head"] == pr["merged"]
     assert "pending" not in result["delivery"]
-    assert len(result["delivery"]["decisions"]) == 5
+    assert len(result["delivery"]["decisions"]) == 6
+    assert {d["policy"] for d in result["delivery"]["decisions"]} == {delivery_config.policy_id()}
 
 
 def test_stale_decisions_and_repair_limit(store, candidate, monkeypatch):
@@ -293,6 +304,7 @@ def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch):
             apply(d, candidate, "stage")
     assert store.get(candidate)["delivery"]["pending"]["failed"]
     monkeypatch.setattr(deployments.Local, "healthy", probe)
+    monkeypatch.setattr(gates, "current", lambda *_: False)
     result = apply(Delivery(Store(store.root)), candidate, "stage")
     assert result["phase"] == "rolled_back"
     assert set(d.view(candidate)["actions"]) == {"lesson"}

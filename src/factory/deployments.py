@@ -1,6 +1,7 @@
 """Versioned release slots. Credentials belong to the operator's injected clients."""
 
 import json
+import re
 from dataclasses import asdict, dataclass
 from typing import Literal, Protocol
 
@@ -70,7 +71,7 @@ class Local:
         files = release["files"]
         return release["artifact"] == fingerprint(files) and any(
             files == {**workspace.seed(), "selector.py": sandbox.selector(order)}
-            for order in (["complete", "tenant"], ["tenant", "complete"])
+            for order in workspace.FILTER_ORDERS
         )
 
 
@@ -149,11 +150,22 @@ def inspect_slot(provider):
         or not slot.operation
     ):
         raise Conflict("Unrecognized deployment state")
+    restored = re.fullmatch(r"[a-f0-9]{64}-rollback", slot.operation)
+    expected = slot.release.get("operation") if slot.release else "empty"
+    if not restored and slot.operation != expected:
+        raise Conflict("Unknown deployment receipt")
     if slot.release:
         value = Release.model_validate(slot.release)
         if value.artifact != fingerprint(value.files):
             raise Conflict("Cannot identify previous release")
     return slot
+
+
+def checked_health(provider, slot):
+    verdict = provider.healthy(slot)
+    if type(verdict) is not bool:
+        raise Conflict("Waiting for a valid health report")
+    return verdict
 
 
 def reconcile(provider, pending, desired, *, guard):
@@ -175,11 +187,11 @@ def reconcile(provider, pending, desired, *, guard):
             or current.version in {before.version, failed.version}
         ):
             raise Conflict("Unknown rollback receipt. Reconcile without overwriting it.")
-        if not provider.healthy(current) or inspect_slot(provider) != current:
+        if not checked_health(provider, current) or inspect_slot(provider) != current:
             raise Conflict("Rollback health unconfirmed. Inspect the target before retrying.")
         return "rolled_back"
     if current == before:
-        if before.release and not provider.healthy(before):
+        if before.operation != "empty" and not checked_health(provider, before):
             raise Conflict("Previous release is unhealthy. Recover the destination first.")
         guard()
         provider.install(before, desired, operation)
@@ -190,7 +202,7 @@ def reconcile(provider, pending, desired, *, guard):
         or current.version == before.version
     ):
         raise Conflict("Unknown destination receipt. Reconcile without overwriting it.")
-    if not provider.healthy(current):
+    if not checked_health(provider, current):
         pending["failed"] = asdict(current)
         return "rollback_required"
     if inspect_slot(provider) != current:

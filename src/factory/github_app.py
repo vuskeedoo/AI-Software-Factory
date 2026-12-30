@@ -89,7 +89,7 @@ class GitHubApp:
         ):
             raise Conflict("Unexpected pull request author, commit or state")
 
-    def open(self, pr, *, guard):
+    def check_refs(self, pr):
         self.protection()
         for branch, expected in [
             ("main", pr["base"]),
@@ -99,6 +99,8 @@ class GitHubApp:
                 raise Conflict(
                     "Publish the exact reviewed branch and verify main before opening a PR"
                 )
+
+    def open(self, pr, *, guard):
         token = os.environ.get("FACTORY_GITHUB_APP_TOKEN")
         if not token:
             raise Conflict("Provide a short-lived GitHub App installation token to the CLI")
@@ -129,6 +131,7 @@ class GitHubApp:
             matches = client.get(path, params=params).raise_for_status().json()
             if not isinstance(matches, list) or len(matches) > 1:
                 raise Conflict("Ambiguous previous submission")
+            self.check_refs(pr)
             if matches:
                 item = matches[0]
             else:
@@ -194,6 +197,16 @@ class GitHubApp:
             or not re.fullmatch("[0-9a-f]{40}", sha or "")
         ):
             raise Conflict("Waiting for an independent protected merge on GitHub")
+        merger = item.get("merged_by") or {}
+        if (
+            not isinstance(merger, dict)
+            or merger.get("type") != "User"
+            or not merger.get("login")
+            or merger["login"] == item["user"]["login"]
+            or type(merger.get("id")) is not int
+            or merger["id"] <= 0
+        ):
+            raise Conflict("Missing independent human merger")
         self.verify_reviews(item, pr, required)
         commit = self.read(self.repo + "/git/commits/" + sha)
         if (

@@ -8,7 +8,7 @@ allow if {
     input.verified
     input.human
     input.target == "local"
-    input.action in {"approve", "changes", "reject", "merge", "dev", "stage", "prod", "lesson"}
+    input.action in {"approve", "changes", "reject", "merge", "dev", "stage", "prod", "rollback", "lesson"}
 }
 
 allow if {
@@ -24,5 +24,5 @@ allow if {
     input.human
     input.live_model
     input.target in {"kubernetes", "enterprise"}
-    input.action in {"dev", "stage", "prod"}
+    input.action in {"dev", "stage", "prod", "rollback"}
 }
