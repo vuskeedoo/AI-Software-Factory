@@ -208,7 +208,7 @@ async function work(id){
   try {await refresh();await pending;}
   finally {clearInterval(timer);if(v===epoch)await detail(id);}
 }
-async function detail(id){
+async function detail(id,decisionError=""){
   const v=++epoch,path="runs/"+id,r=await api(path);
   if(v!==epoch)return;
   const state=r.phase;
@@ -251,21 +251,21 @@ async function detail(id){
     page.append(box("card",title("Review evidence"),details("Local change",r.git.patch,true),
       details("Verification",JSON.stringify({commit:r.git.head,negative:r.negative,candidate:r.proof,scans,policy:r.policy},null,2),true)));
   }
-  if(person?.delivery_enabled && (r.delivery || readyForReview(state))){
+  if(person?.delivery_enabled && (decisionError || r.delivery || readyForReview(state))){
     const panel=box("card delivery",title("Review and delivery"));
     page.append(panel);
-    try {
-      const view=await api(path+"/delivery");
-      if(v!==epoch)return;
-      if(view.review_snapshot!==r.review_snapshot)throw Error("This run changed. Refresh before deciding.");
-      deliveryPanel(panel,r,view);
-    } catch(e) {
-      if(v!==epoch)return;
-      if(r.delivery){
-        panel.append(hint("Saved delivery record · live checks unavailable. Actions are disabled."));
-        deliveryPanel(panel,r,{actions:{}});
+    if(decisionError){
+      savedReview(panel,r,decisionError);
+    } else {
+      try {
+        const view=await api(path+"/delivery");
+        if(v!==epoch)return;
+        if(view.review_snapshot!==r.review_snapshot)throw Error("This run changed. Refresh before deciding.");
+        deliveryPanel(panel,r,view);
+      } catch(e) {
+        if(v!==epoch)return;
+        savedReview(panel,r,e.message);
       }
-      panel.append(hint(e.message),button("Refresh review",()=>detail(id),"secondary"));
     }
   }
   const roles=box("card",title("Agent handoffs"));
@@ -282,6 +282,13 @@ async function detail(id){
   for (const rule of rules) memory.append(box("row",box("",el("code","Source "+rule.source),hint(rule.rule),hint("Expires "+date(rule,"expires"))),
     button("Retire",async()=>{await api("retire/"+rule.id,{}); await detail(id);},"secondary")));
   page.append(memory);
+}
+function savedReview(panel,r,message){
+  panel.replaceChildren(title("Review and delivery"),hint(message),button("Refresh review",()=>detail(r.id),"secondary"));
+  if(r.delivery){
+    panel.append(hint("Saved delivery record · live checks unavailable. Actions are disabled."));
+    deliveryPanel(panel,r,{actions:{}});
+  }
 }
 function deliveryPanel(panel,r,view){
   const record=r.delivery || {},pr=record.pr;
@@ -343,14 +350,8 @@ function deliveryPanel(panel,r,view){
         if(panel.isConnected)await detail(r.id);
       } catch(e) {
         if(!panel.isConnected)return;
-        message.textContent=e.message;
-        panel.replaceChildren(title("Review and delivery"),message,button("Refresh review",()=>detail(r.id),"secondary"));
-        try {
-          const saved=await api("runs/"+r.id);
-          if(panel.isConnected && saved.delivery)deliveryPanel(panel,saved,{actions:{}});
-        } catch(readError) {
-          if(panel.isConnected)panel.append(hint(readError.message));
-        }
+        savedReview(panel,r,e.message);
+        await detail(r.id,e.message);
       } finally {actions.inert=false;}
     },action==="reject"?"danger":action==="changes"?"secondary":""));
   }
