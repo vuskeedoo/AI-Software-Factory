@@ -24,6 +24,29 @@ def expired():
     raise Conflict("Approval expired during preflight")
 
 
+@pytest.mark.parametrize("value", ["*", 'W/"etag"', "bare", '"one", "two"', '""'])
+def test_require_one_strong_etag(value):
+    def get(request):
+        assert request.method == "GET"
+        return httpx.Response(
+            200, headers={"ETag": value}, json={"release": {}, "operation": "empty"}
+        )
+
+    with (
+        httpx.Client(
+            base_url="https://synthetic.invalid", transport=httpx.MockTransport(get)
+        ) as client,
+        pytest.raises(Conflict, match="strong"),
+    ):
+        deployments.inspect_slot(deployments.Enterprise(client, "documents", "dev"))
+
+
+def test_reserved_empty_receipt_cannot_hide_a_release():
+    slot = deployments.Slot("1", deployments.release("empty", {"file": "present"}), "empty")
+    with pytest.raises(Conflict, match="Unknown"):
+        deployments.inspect_slot(SimpleNamespace(read=lambda: slot))
+
+
 def test_poll_recovers_after_sqlite_busy(store, monkeypatch):
     def busy():
         exc = sqlite3.OperationalError("busy")

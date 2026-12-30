@@ -157,10 +157,11 @@ async function operations(){
         stat("Review ready",rows.filter(r=>r.phase==="review_ready").length)),title("Recent work"));
   page.append(runList(rows));
 }
+const readyForReview=phase=>["review_ready","fixture_verified"].includes(phase);
 async function reviews(){
   const v=++epoch,rows=await api("runs");
   if(v!==epoch)return;
-  const ready=rows.filter(r=>["review_ready","fixture_verified"].includes(r.phase));
+  const ready=rows.filter(r=>readyForReview(r.phase));
   const delivery=rows.filter(r=>["approved","pr_open","merged","dev_healthy","stage_healthy","prod_healthy","rolled_back","rejected"].includes(r.phase));
   page.replaceChildren(heading("Reviews"),hint("Review code, verify the destination and decide one step at a time. Showing the latest 100 requests."),
     title("Awaiting a decision · "+ready.length),runList(ready),title("Delivery history · "+delivery.length),runList(delivery));
@@ -250,7 +251,7 @@ async function detail(id){
     page.append(box("card",title("Review evidence"),details("Local change",r.git.patch,true),
       details("Verification",JSON.stringify({commit:r.git.head,negative:r.negative,candidate:r.proof,scans,policy:r.policy},null,2),true)));
   }
-  if(person?.delivery_enabled && (r.delivery || ["fixture_verified","review_ready"].includes(state))){
+  if(person?.delivery_enabled && (r.delivery || readyForReview(state))){
     const panel=box("card delivery",title("Review and delivery"));
     page.append(panel);
     try {
@@ -260,6 +261,10 @@ async function detail(id){
       deliveryPanel(panel,r,view);
     } catch(e) {
       if(v!==epoch)return;
+      if(r.delivery){
+        panel.append(hint("Saved delivery record · live checks unavailable. Actions are disabled."));
+        deliveryPanel(panel,r,{actions:{}});
+      }
       panel.append(hint(e.message),button("Refresh review",()=>detail(id),"secondary"));
     }
   }

@@ -1,6 +1,7 @@
 """Synthetic review, Git and delivery exercises. No production credentials or network."""
 
 import json
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -23,8 +24,7 @@ from factory.flow import Factory
 from factory.store import Conflict, Limits, Store, fingerprint
 
 
-@pytest.fixture
-def candidate(store, monkeypatch):
+def synthetic_checks(monkeypatch):
     monkeypatch.setattr(
         gates,
         "scan",
@@ -40,6 +40,17 @@ def candidate(store, monkeypatch):
     )
     monkeypatch.setattr(gates, "authorize", lambda decision: all(decision.values()))
     monkeypatch.setattr(delivery_config, "authorize", lambda *_: None)
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory):
+    store = Store(tmp_path_factory.mktemp("review"))
+    with pytest.MonkeyPatch.context() as patch:
+        synthetic_checks(patch)
+        return store.root, prepare_run(store)
+
+
+def prepare_run(store):
     factory = Factory(store)
     rid = factory.submit(agents.Request(model="fixture"))["id"]
     for phase in ("spec", "plan"):
@@ -47,6 +58,15 @@ def candidate(store, monkeypatch):
         assert result["phase"] == phase
         factory.approve(rid, result["revision"])
     assert factory.work(rid)["phase"] == "fixture_verified"
+    return rid
+
+
+@pytest.fixture
+def candidate(store, monkeypatch, template):
+    # Clone the quiescent fixture. Every test owns its SQLite ledger, refs and files.
+    folder, rid = template
+    shutil.copytree(folder, store.root, dirs_exist_ok=True)
+    synthetic_checks(monkeypatch)
     return rid
 
 
@@ -298,13 +318,27 @@ def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch):
             raise OSError("Simulated interruption before rollback")
         return install(self, expected, desired, operation)
 
+    # Model an external write that committed with no acknowledgement. Simulate its receipt
+    # in a second transaction since the SQLite simulator itself shares the run transaction.
+    with monkeypatch.context() as patch:
+
+        def stop_after_intent(*args):
+            raise OSError("Simulated timeout")
+
+        patch.setattr(d, "_finish", stop_after_intent)
+        with pytest.raises(Conflict, match="incomplete"):
+            apply(d, candidate, "stage")
+    pending = store.get(candidate)["delivery"]["pending"]
+    with store.tx() as sql:
+        stage = deployments.Local(sql, "documents", "stage")
+        stage.install(stage.read(), pending["release"], pending["revision"])
+    monkeypatch.setattr(gates, "current", lambda *_: False)
     with monkeypatch.context() as patch:
         patch.setattr(deployments.Local, "install", stop_before_restore)
         with pytest.raises(Conflict, match="incomplete"):
             apply(d, candidate, "stage")
     assert store.get(candidate)["delivery"]["pending"]["failed"]
     monkeypatch.setattr(deployments.Local, "healthy", probe)
-    monkeypatch.setattr(gates, "current", lambda *_: False)
     result = apply(Delivery(Store(store.root)), candidate, "stage")
     assert result["phase"] == "rolled_back"
     assert set(d.view(candidate)["actions"]) == {"lesson"}
@@ -312,3 +346,5 @@ def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch):
         assert deployments.Local(sql, "documents", "stage").read().release == old
         assert not deployments.Local(sql, "documents", "prod").read().release
     assert not store.recall("documents")
+    apply(d, candidate, "lesson")
+    assert "rollback" in Store(store.root).recall("documents")[0]["rule"]

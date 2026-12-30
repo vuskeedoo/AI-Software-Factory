@@ -3,7 +3,7 @@
 import json
 import re
 from dataclasses import asdict, dataclass
-from typing import Literal, Protocol
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -34,6 +34,22 @@ class Slot:
     version: str
     release: dict
     operation: str = "empty"
+
+
+class SavedSlot(TypedDict):
+    version: str
+    release: dict
+    operation: str
+
+
+class PendingDeployment(TypedDict):
+    action: str
+    revision: str
+    expires: int
+    policy: str
+    before: SavedSlot
+    release: dict
+    failed: NotRequired[SavedSlot]
 
 
 class Provider(Protocol):
@@ -124,7 +140,10 @@ class Enterprise:
     def read(self):
         result = self.client.get(self.path).raise_for_status()
         data = result.json()
-        return Slot(result.headers["ETag"], data["release"], data["operation"])
+        version = result.headers["ETag"]
+        if not re.fullmatch(r'"[!#-~]+"', version):
+            raise Conflict("Expected one strong version ETag")
+        return Slot(version, data["release"], data["operation"])
 
     def install(self, expected, desired, operation):
         self.client.put(
@@ -152,7 +171,7 @@ def inspect_slot(provider):
         raise Conflict("Unrecognized deployment state")
     restored = re.fullmatch(r"[a-f0-9]{64}-rollback", slot.operation)
     expected = slot.release.get("operation") if slot.release else "empty"
-    if not restored and slot.operation != expected:
+    if (slot.release and expected == "empty") or (not restored and slot.operation != expected):
         raise Conflict("Unknown deployment receipt")
     if slot.release:
         value = Release.model_validate(slot.release)
@@ -168,7 +187,7 @@ def checked_health(provider, slot):
     return verdict
 
 
-def reconcile(provider, pending, desired, *, guard):
+def reconcile(provider, pending: PendingDeployment, desired, *, guard):
     """Recover lost responses by reading the destination. Never overwrite a third release."""
     before = Slot(**pending["before"])
     current = inspect_slot(provider)
