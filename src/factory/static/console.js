@@ -154,7 +154,7 @@ async function operations(){
   page.replaceChildren(box("row",heading("Factory operations"),button("New request  +",newRun)),
     hint("Local work queue · most recent 100 requests"),
     box("stats",stat("Runs",rows.length),stat("Decisions",rows.filter(r=>["spec","plan"].includes(r.phase)).length),
-        stat("Review ready",rows.filter(r=>r.phase==="review_ready").length)),title("Recent work"));
+        stat("Review ready",rows.filter(r=>readyForReview(r.phase)).length)),title("Recent work"));
   page.append(runList(rows));
 }
 const readyForReview=phase=>["review_ready","fixture_verified"].includes(phase);
@@ -312,6 +312,7 @@ function deliveryPanel(panel,r,view){
   if(r.phase==="rolled_back")panel.append(hint("Health check failed. Previous state restored. Promotion stopped."));
   if(!Object.keys(view.actions).length)return;
   if(view.reconcile)panel.append(hint("An operation is pending. Check the target before authorizing a retry of the same operation."));
+  if(record.pending?.observation)panel.append(hint("Installation reported healthy at "+date(record.pending.observation,"ts")+". Promotion remains blocked until verification succeeds."));
   if(view.actions.publish || view.actions.confirm){
     panel.append(hint("Use the owner CLI to "+(view.actions.publish?"open the GitHub PR after publishing the branch.":"verify the protected GitHub merge.")),
       el("code","factory delivery "+r.id));
@@ -319,7 +320,7 @@ function deliveryPanel(panel,r,view){
   }
   const [noteBox,note]=field("Review note · required for changes or rejection","","textarea");
   note.maxLength=500;
-  if(view.actions.changes)panel.append(hint("Approval prepares the selector change in a private Git copy. Request changes to check "+
+  if(view.actions.changes)panel.append(hint((view.actions.approve?"Approval prepares the selector change in a private Git copy. ":"Scripted runs cannot publish to GitHub. ")+"Request changes to check "+
     (view.change_first==="complete"?"completion":"tenant")+" first and repeat verification. Start a new request for other changes."),noteBox);
   panel.append(hint("Decision expires "+date(view,"expires")));
   const actions=box("actions"),message=hint("");

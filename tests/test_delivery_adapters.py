@@ -12,6 +12,7 @@ from sqlalchemy.exc import OperationalError
 
 from factory import delivery_config, deployments
 from factory.api import process_waiting
+from factory.delivery import Delivery
 from factory.github_app import GitHubApp, GitHubTarget
 from factory.store import Conflict, fingerprint
 
@@ -45,6 +46,30 @@ def test_reserved_empty_receipt_cannot_hide_a_release():
     slot = deployments.Slot("1", deployments.release("empty", {"file": "present"}), "empty")
     with pytest.raises(Conflict, match="Unknown"):
         deployments.inspect_slot(SimpleNamespace(read=lambda: slot))
+
+
+def test_version_change_during_final_checks_holds_receipt(monkeypatch):
+    service = Delivery(None)
+    release = deployments.release("new", {"x": "synthetic"})
+    run = {"delivery": {"artifact": release["artifact"]}}
+    pending = {
+        "before": asdict(deployments.Slot("1", {})),
+        "action": "dev",
+        "revision": "new",
+        "release": release,
+    }
+    slot = deployments.Slot("2", release, "new")
+    provider = SimpleNamespace(read=lambda: slot, healthy=lambda _: True)
+    monkeypatch.setattr(service, "provider", lambda *_: provider)
+
+    def drift():
+        nonlocal slot
+        slot = deployments.Slot("3", release, "new")
+
+    assert service._deploy(None, run, delivery_config.Profile(), pending, drift) == "held"
+    assert pending["observation"]["version"] == "2"
+    with pytest.raises(Conflict, match="Observed"):
+        service._deploy(None, run, delivery_config.Profile(), pending, permit)
 
 
 def test_poll_recovers_after_sqlite_busy(store, monkeypatch):
@@ -220,6 +245,12 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
         (approval, "commit_id", pr["base"]),
         (approval, "submitted_at", "2026-01-02T00:00:00Z"),
         (approval["user"], "type", "Bot"),
+        (approval["user"], "id", None),
+        (approval["user"], "id", True),
+        (approval["user"], "login", " "),
+        (approval["user"], "login", ""),
+        (approval["user"], "login", item["user"]["login"]),
+        (item["merged_by"], "id", -1),
         (item["merged_by"], "type", "Bot"),
         (item, "merged_by", None),
         (refs, "/pulls/7/reviews?per_page=100", []),
@@ -322,7 +353,7 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
         assert outcome == ("rolled_back" if failure else "healthy")
         assert state == ([old, desired, old] if failure else [old, desired])
         state.append({**desired, "operation": "another"})
-        with pytest.raises(Conflict, match="Unknown"):
+        with pytest.raises(Conflict, match="Unknown|Observed"):
             deployments.reconcile(provider, pending, desired, guard=permit)
         assert state[-1]["operation"] == "another"
 

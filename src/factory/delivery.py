@@ -202,7 +202,9 @@ class Delivery:
             return {"actions": {}}
         record = run.get("delivery", {})
         if settings.github and run["model"] == "fixture":
-            raise Conflict("Scripted runs cannot publish to GitHub")
+            if run["phase"] not in READY or record.get("pending"):
+                raise Conflict("Scripted runs cannot publish to GitHub")
+            actions = ["changes", "reject"]
         if (
             run["phase"] in READY
             or run["phase"] == "approved"
@@ -310,6 +312,10 @@ class Delivery:
                 pending = record.get("pending")
             if pending:
                 outcome = self._finish(rid, pending["revision"])
+                if outcome == "held":
+                    raise Conflict(
+                        "Recorded the observed installation. Forward checks blocked promotion."
+                    )
                 if outcome == "rollback_required":
                     # Commit the observed failure before issuing any compensating write.
                     self._finish(rid, pending["revision"])
@@ -369,6 +375,12 @@ class Delivery:
             elif action not in config.STAGES:
                 validate_candidate(self.store, sql, run)
 
+            def checked_source():
+                source = repository.Repository.resolve(self.store, run, settings.application)
+                if source.identity() != record["source"]:
+                    raise Conflict("Application source changed during preflight")
+                return source
+
             def guard():
                 if "failed" not in pending:
                     if action in config.STAGES:
@@ -380,25 +392,23 @@ class Delivery:
                             state="open" if settings.github else "merged",
                         )
                     if action in {"approve", "merge", "publish"}:
-                        current = repository.Repository.resolve(
-                            self.store, run, settings.application
-                        )
-                        if current.identity() != record["source"]:
-                            raise Conflict("Application source changed during preflight")
+                        checked_source()
                     validate_candidate(self.store, sql, run)
                 check_authority(
                     self.store, sql, run, settings, pending, recovery="failed" in pending
                 )
 
             if action == "approve":
-                source = repository.Repository.resolve(self.store, run, settings.application)
-                if source.identity() != record["source"]:
-                    raise Conflict("Application changed during approval")
+                source = checked_source()
                 guard()
                 record["pr"] = source.stage(self.store, run, revision, guard=guard)
                 run["phase"] = "approved" if settings.github else "pr_open"
             elif action in config.STAGES:
-                if self._deploy(sql, run, settings, pending, guard) == "rollback_required":
+                outcome = self._deploy(sql, run, settings, pending, guard)
+                if outcome == "held":
+                    save(self.store, sql, run, "installation observed, promotion held", revision)
+                    return outcome
+                if outcome == "rollback_required":
                     save(self.store, sql, run, "rollback required", revision)
                     return "rollback_required"
             else:
@@ -435,11 +445,18 @@ class Delivery:
         if result == "rollback_required":
             return result
         if result == "healthy":
-            # A healthy acknowledgement alone cannot advance a stale or changed run.
-            guard()
-            current = deployments.inspect_slot(provider)
-            if current.operation != pending["revision"] or current.release != release:
-                raise Conflict("Installation changed during promotion checks")
+            # Preserve the observation even if the operator cannot advance this revision.
+            try:
+                guard()
+                current = deployments.inspect_slot(provider)
+                if (
+                    current.operation != pending["revision"]
+                    or current.release != release
+                    or current.version != pending["observation"]["version"]
+                ):
+                    return "held"
+            except (Conflict, *ERRORS):
+                return "held"
         self._receipt(run, pending, dest, result)
 
     def _check_previous(self, sql, run, settings, files):
@@ -449,6 +466,7 @@ class Delivery:
             if (
                 actual.release != deployments.release(earlier["operation"], files)
                 or actual.operation != earlier["operation"]
+                or actual.version != earlier["version"]
                 or not deployments.checked_health(previous, actual)
                 or deployments.inspect_slot(previous) != actual
             ):
@@ -464,6 +482,7 @@ class Delivery:
                 "stage": stage,
                 "operation": pending["revision"],
                 "receipt": pending["revision"] + ("-rollback" if result == "rolled_back" else ""),
+                "version": pending["observation"]["version"],
                 "artifact": record["artifact"],
                 "outcome": result,
                 "ts": int(time.time()),

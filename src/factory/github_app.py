@@ -20,6 +20,19 @@ class GitHubTarget(BaseModel):
     app: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")
 
 
+def independent_human(person, author):
+    return (
+        isinstance(person, dict)
+        and person.get("type") == "User"
+        and type(person.get("id")) is int
+        and person["id"] > 0
+        and isinstance(person.get("login"), str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", person["login"]) is not None
+        and person["login"].casefold() != author["login"].casefold()
+        and person["id"] != author.get("id")
+    )
+
+
 def read_github(path):
     # The maintainer's read session checks settings the PR-only App cannot read.
     env = {
@@ -70,6 +83,7 @@ class GitHubApp:
             and rules["allow_force_pushes"]["enabled"] is False
             and rules["allow_deletions"]["enabled"] is False
             and rules["required_conversation_resolution"]["enabled"] is True
+            and type(reviews["required_approving_review_count"]) is int
             and reviews["required_approving_review_count"] >= 1
             and reviews["dismiss_stale_reviews"] is True
             and not any(reviews.get("bypass_pull_request_allowances", {}).values())
@@ -174,8 +188,10 @@ class GitHubApp:
             if review["state"] not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
                 continue
             user = review["user"]
-            if user["type"] != "User" or user["login"] == item["user"]["login"]:
+            if isinstance(user, dict) and user.get("type") == "Bot":
                 continue
+            if not independent_human(user, item["user"]):
+                raise Conflict("Invalid reviewer identity")
             if datetime.fromisoformat(review["submitted_at"]) <= merged:
                 voters[user["id"]] = (
                     review["state"] == "APPROVED"
@@ -197,15 +213,7 @@ class GitHubApp:
             or not re.fullmatch("[0-9a-f]{40}", sha or "")
         ):
             raise Conflict("Waiting for an independent protected merge on GitHub")
-        merger = item.get("merged_by") or {}
-        if (
-            not isinstance(merger, dict)
-            or merger.get("type") != "User"
-            or not merger.get("login")
-            or merger["login"] == item["user"]["login"]
-            or type(merger.get("id")) is not int
-            or merger["id"] <= 0
-        ):
+        if not independent_human(item.get("merged_by"), item["user"]):
             raise Conflict("Missing independent human merger")
         self.verify_reviews(item, pr, required)
         commit = self.read(self.repo + "/git/commits/" + sha)

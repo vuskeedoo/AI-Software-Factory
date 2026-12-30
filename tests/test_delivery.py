@@ -278,6 +278,12 @@ def test_mapped_checkout_drift_and_unrelated_files(store, candidate):
         )
     )
     d = Delivery(store)
+    mapped = json.loads(path.read_text())
+    mapped["documents"]["github"] = {"app": "sample", "repository": "demo/app", "repository_id": 42}
+    path.write_text(json.dumps(mapped))
+    assert set(d.view(candidate)["actions"]) == {"changes", "reject"}
+    del mapped["documents"]["github"]
+    path.write_text(json.dumps(mapped))
     run = apply(d, candidate, "approve")
     pr = run["delivery"]["pr"]
     folder = repository.verify_export(store, pr, run["code"])
@@ -333,6 +339,14 @@ def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch):
         stage = deployments.Local(sql, "documents", "stage")
         stage.install(stage.read(), pending["release"], pending["revision"])
     monkeypatch.setattr(gates, "current", lambda *_: False)
+    with monkeypatch.context() as patch:
+        patch.setattr(deployments.Local, "healthy", probe)
+        with pytest.raises(Conflict, match="blocked promotion"):
+            apply(d, candidate, "stage")
+    held = store.get(candidate)
+    assert held["phase"] == "dev_healthy"
+    assert held["delivery"]["pending"]["observation"]["operation"] == pending["revision"]
+    assert set(d.view(candidate)["actions"]) == {"stage"}
     with monkeypatch.context() as patch:
         patch.setattr(deployments.Local, "install", stop_before_restore)
         with pytest.raises(Conflict, match="incomplete"):

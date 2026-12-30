@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from dataclasses import asdict, dataclass
 from typing import Literal, NotRequired, Protocol, TypedDict
 
@@ -50,6 +51,7 @@ class PendingDeployment(TypedDict):
     before: SavedSlot
     release: dict
     failed: NotRequired[SavedSlot]
+    observation: NotRequired[dict]
 
 
 class Provider(Protocol):
@@ -208,7 +210,14 @@ def reconcile(provider, pending: PendingDeployment, desired, *, guard):
             raise Conflict("Unknown rollback receipt. Reconcile without overwriting it.")
         if not checked_health(provider, current) or inspect_slot(provider) != current:
             raise Conflict("Rollback health unconfirmed. Inspect the target before retrying.")
+        pending["observation"] = observation(current)
         return "rolled_back"
+    if "observation" in pending and (
+        current.version != pending["observation"]["version"]
+        or current.operation != operation
+        or current.release != desired
+    ):
+        raise Conflict("Observed installation changed. Inspect the destination before retrying.")
     if current == before:
         if before.operation != "empty" and not checked_health(provider, before):
             raise Conflict("Previous release is unhealthy. Recover the destination first.")
@@ -222,8 +231,19 @@ def reconcile(provider, pending: PendingDeployment, desired, *, guard):
     ):
         raise Conflict("Unknown destination receipt. Reconcile without overwriting it.")
     if not checked_health(provider, current):
+        pending.pop("observation", None)
         pending["failed"] = asdict(current)
         return "rollback_required"
     if inspect_slot(provider) != current:
         raise Conflict("Destination changed during verification")
+    pending["observation"] = observation(current)
     return "healthy"
+
+
+def observation(slot):
+    return {
+        "version": slot.version,
+        "operation": slot.operation,
+        "healthy": True,
+        "ts": int(time.time()),
+    }
