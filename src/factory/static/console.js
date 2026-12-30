@@ -294,11 +294,11 @@ function deliveryPanel(panel,r,view){
   const record=r.delivery || {},pr=record.pr;
   const labels={approve:"Approve",changes:"Request changes",reject:"Reject",merge:"Merge local PR",
     dev:"Deploy to dev",stage:"Promote to stage",prod:"Promote to prod",lesson:"Save lesson"};
-  const latest=record.decisions?.at(-1);
-  const source=view.source || latest?.source;
-  const target=(Object.hasOwn(view,"github") ? view.github : latest?.github) || "Private local mirror";
-  const destinations=view.destinations || latest?.destinations || {};
-  if(source)panel.append(hint(target+" · "+source.path),el("code","Base "+source.base+"\nArtifact "+(view.artifact || latest.artifact)));
+  const lastDecision=record.decisions?.at(-1);
+  const saved=lastDecision?.head===r.git?.head ? lastDecision : null;
+  const {source,artifact,github,destinations={}}=view.source ? view : (saved || {});
+  const target=github || "Private local mirror";
+  if(source)panel.append(hint(target+" · "+source.path),el("code","Base "+source.base+"\nArtifact "+artifact));
   if(pr)panel.append(details(pr.number?"GitHub PR #"+pr.number:"Application branch",pr.branch+"\nHead "+pr.head+(pr.merged?"\nMerged "+pr.merged:""),true));
   const stages=box("stats");
   for(const stage of ["dev","stage","prod"]){
