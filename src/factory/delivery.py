@@ -382,6 +382,7 @@ class Delivery:
                 return source
 
             def guard():
+                source = None
                 if "failed" not in pending:
                     if action in config.STAGES:
                         self._check_previous(sql, run, settings, pending["release"]["files"])
@@ -392,15 +393,15 @@ class Delivery:
                             state="open" if settings.github else "merged",
                         )
                     if action in {"approve", "merge", "publish"}:
-                        checked_source()
+                        source = checked_source()
                     validate_candidate(self.store, sql, run)
                 check_authority(
                     self.store, sql, run, settings, pending, recovery="failed" in pending
                 )
+                return source
 
             if action == "approve":
-                source = checked_source()
-                guard()
+                source = guard()
                 record["pr"] = source.stage(self.store, run, revision, guard=guard)
                 run["phase"] = "approved" if settings.github else "pr_open"
             elif action in config.STAGES:
@@ -444,19 +445,18 @@ class Delivery:
         result = deployments.reconcile(provider, pending, release, guard=guard)
         if result == "rollback_required":
             return result
-        if result == "healthy":
-            # Preserve the observation even if the operator cannot advance this revision.
-            try:
+        # Preserve the health-checked revision even if the final read fails or shows drift.
+        observed = pending["observation"]
+        expected = release if result == "healthy" else pending["before"]["release"]
+        try:
+            if result == "healthy":
                 guard()
-                current = deployments.inspect_slot(provider)
-                if (
-                    current.operation != pending["revision"]
-                    or current.release != release
-                    or current.version != pending["observation"]["version"]
-                ):
-                    return "held"
-            except (Conflict, *ERRORS):
+            if deployments.inspect_slot(provider) != deployments.Slot(
+                observed["version"], expected, observed["operation"]
+            ):
                 return "held"
+        except (Conflict, *ERRORS):
+            return "held"
         self._receipt(run, pending, dest, result)
 
     def _check_previous(self, sql, run, settings, files):

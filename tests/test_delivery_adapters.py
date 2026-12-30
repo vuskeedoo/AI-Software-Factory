@@ -48,7 +48,8 @@ def test_reserved_empty_receipt_cannot_hide_a_release():
         deployments.inspect_slot(SimpleNamespace(read=lambda: slot))
 
 
-def test_version_change_during_final_checks_holds_receipt(monkeypatch):
+@pytest.mark.parametrize("when", ["health", "guard", "read_timeout"])
+def test_version_change_during_final_checks_holds_receipt(monkeypatch, when):
     service = Delivery(None)
     release = deployments.release("new", {"x": "synthetic"})
     run = {"delivery": {"artifact": release["artifact"]}}
@@ -59,15 +60,28 @@ def test_version_change_during_final_checks_holds_receipt(monkeypatch):
         "release": release,
     }
     slot = deployments.Slot("2", release, "new")
-    provider = SimpleNamespace(read=lambda: slot, healthy=lambda _: True)
-    monkeypatch.setattr(service, "provider", lambda *_: provider)
 
     def drift():
         nonlocal slot
         slot = deployments.Slot("3", release, "new")
 
-    assert service._deploy(None, run, delivery_config.Profile(), pending, drift) == "held"
+    def timeout():
+        raise httpx.ReadTimeout("lost last read")
+
+    def health(_):
+        if when == "health":
+            drift()
+        if when == "read_timeout":
+            provider.read = timeout
+        return True
+
+    provider = SimpleNamespace(read=lambda: slot, healthy=health)
+    monkeypatch.setattr(service, "provider", lambda *_: provider)
+    guard = drift if when == "guard" else permit
+    assert service._deploy(None, run, delivery_config.Profile(), pending, guard) == "held"
     assert pending["observation"]["version"] == "2"
+    provider.read = lambda: slot
+    drift()
     with pytest.raises(Conflict, match="Observed"):
         service._deploy(None, run, delivery_config.Profile(), pending, permit)
 

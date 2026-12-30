@@ -147,9 +147,12 @@ class Budgets:
             }
             affected = []
             for (body,) in sql(
-                "SELECT body FROM runs WHERE phase NOT IN ('review_ready','fixture_verified','advisory','superseded')"
+                "SELECT body FROM runs WHERE phase IN ('queued','spec','planning','plan','building',"
+                "'paused','waiting','review_ready','fixture_verified')"
             ):
                 run = json.loads(body)
+                if run.get("delivery", {}).get("pending"):
+                    continue
                 path = profile(run)
                 if scope and not (
                     path == scope or path.startswith(scope + "/") or scope.startswith(path + "/")

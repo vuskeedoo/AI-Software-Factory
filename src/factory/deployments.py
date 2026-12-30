@@ -194,6 +194,15 @@ def reconcile(provider, pending: PendingDeployment, desired, *, guard):
     before = Slot(**pending["before"])
     current = inspect_slot(provider)
     operation = desired["operation"]
+    if "observation" in pending:
+        observed = pending["observation"]
+        payload = before.release if "failed" in pending else desired
+        if (
+            current.version != observed["version"]
+            or current.operation != observed["operation"]
+            or current.release != payload
+        ):
+            raise Conflict("Unknown revision. Observed installation changed before retry.")
     if "failed" in pending:
         # A recorded failure is final, even if the failed release later reports healthy.
         failed = Slot(**pending["failed"])
@@ -208,16 +217,10 @@ def reconcile(provider, pending: PendingDeployment, desired, *, guard):
             or current.version in {before.version, failed.version}
         ):
             raise Conflict("Unknown rollback receipt. Reconcile without overwriting it.")
-        if not checked_health(provider, current) or inspect_slot(provider) != current:
+        if not checked_health(provider, current):
             raise Conflict("Rollback health unconfirmed. Inspect the target before retrying.")
         pending["observation"] = observation(current)
         return "rolled_back"
-    if "observation" in pending and (
-        current.version != pending["observation"]["version"]
-        or current.operation != operation
-        or current.release != desired
-    ):
-        raise Conflict("Observed installation changed. Inspect the destination before retrying.")
     if current == before:
         if before.operation != "empty" and not checked_health(provider, before):
             raise Conflict("Previous release is unhealthy. Recover the destination first.")
@@ -234,8 +237,7 @@ def reconcile(provider, pending: PendingDeployment, desired, *, guard):
         pending.pop("observation", None)
         pending["failed"] = asdict(current)
         return "rollback_required"
-    if inspect_slot(provider) != current:
-        raise Conflict("Destination changed during verification")
+    # Pin the health-checked revision before the coordinator's final read can fail.
     pending["observation"] = observation(current)
     return "healthy"
 

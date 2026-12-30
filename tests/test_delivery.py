@@ -139,6 +139,7 @@ def test_review_repair_promotion_restart_and_lesson(store, candidate, monkeypatc
 def test_api_privileges_race_and_rejection(store, candidate, client, sign_in):
     path = f"/api/runs/{candidate}/delivery"
     choice = request(Delivery(store), candidate, "reject", "do not deliver")
+    assert store.configure(1, Limits(repairs=0), preview=True)["affected_runs"] == [candidate]
     assert client.get(path).status_code == 401
     sign_in(store.invite("guest"))
     assert client.get(path).status_code == 403
@@ -152,6 +153,7 @@ def test_api_privileges_race_and_rejection(store, candidate, client, sign_in):
     assert client.post(path, json=choice.model_dump()).status_code == 409
     assert store.history(candidate)[-1]["actor"] == owner["id"]
     assert store.get(candidate)["proof"]["passed"]
+    assert store.configure(1, Limits(repairs=0), preview=True)["affected_runs"] == []
     rejected = store.get(candidate)["delivery"]["decisions"][-1]
     assert (
         rejected["source"]["path"] == "selector.py"
