@@ -82,7 +82,7 @@ class Access:
             self.event(sql, "operator", "access denied", f"{status} {action}")
 
     def principal(self, session):
-        with self.tx() as sql:
+        with self.read_only() as sql:
             row = sql(
                 "SELECT g.id, o.guest FROM guests g LEFT JOIN owners o ON o.guest=g.id WHERE g.session=? AND g.revoked=0 AND g.expires>?",
                 (fingerprint(session), int(time.time())),

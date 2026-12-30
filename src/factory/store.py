@@ -23,6 +23,7 @@ def home():
 
 
 SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS environments(slot TEXT PRIMARY KEY, version INTEGER, body TEXT, operation TEXT)",
     "CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS worker_slots(run TEXT PRIMARY KEY,scope TEXT)",
     "CREATE TABLE IF NOT EXISTS profiles(version INTEGER PRIMARY KEY, scope TEXT, body TEXT)",
@@ -52,6 +53,12 @@ class Store(Budgets, Access):
             if "actor" not in {row[1] for row in sql("PRAGMA table_info(events)")}:
                 sql("ALTER TABLE events ADD COLUMN actor TEXT")
             sql("INSERT OR IGNORE INTO budgets VALUES (1,?)", (Limits().model_dump_json(),))
+
+    @contextmanager
+    def read_only(self):
+        with self.engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA query_only=ON")
+            yield conn.exec_driver_sql
 
     @contextmanager
     def tx(self):
@@ -144,7 +151,7 @@ class Store(Budgets, Access):
         }
 
     def waiting(self):
-        with self.tx() as sql:
+        with self.read_only() as sql:
             now = int(time.time())
             if sql("SELECT 1 FROM usage WHERE busy_until>? LIMIT 1", (now,)).scalar():
                 return None
