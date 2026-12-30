@@ -5,15 +5,17 @@ Follow [Quick start](../README.md) from a trusted checkout. Run the examples bel
 ## Try the workflow
 
 1. Start the loopback console with `factory start` and issue `factory login` in a second terminal. The one-time code expires after 15 minutes. Sign out when finished. Stop the foreground server with Ctrl+C.
-2. Choose **New request**. Use the default tenant export. Local Ollama must already serve `qwen3:4b` or `qwen3:8b`. Select **fixture** to use scripted agent responses, labeled separately. A model failure pauses the run.
+2. Choose **New request**. Use the default tenant export. The console, CLI and API default to `qwen3:8b`. Select `qwen3:4b` for a smaller model or **fixture** for scripted responses. Run `factory doctor` to see which models Ollama can serve locally. If the selected model is unavailable, the run pauses without switching models.
 3. Inspect the request, clarification and proposed defaults. Select **Answer a question or revise scope** to record a clarification. This supersedes the draft, retires its promoted decision and requires fresh approvals. The CLI equivalent is `factory revise <run-id> <revision> "Only manual downloads for the requester"`. Approve the exact spec to draft a plan. Inspect the plan. Its approval authorizes the isolated sample only. The software agent chooses a bounded filter expression. The platform and QA agents provide independent assessments. Mandatory tests live outside the editable workspace.
 4. The local Git repo for the run starts with a seeded tenant error. The factory verifies that the protected guest test fails on the seed and passes on the new selector. Checkov examines the example Kubernetes manifest. Trivy examines the staged service, selector and manifest for secrets and inventories the factory dependency lock. A missing package invalidates its report. OPA evaluates the local review decision. No deployment or real PR is created.
 5. Select **Record approved rule** to promote the approved tenant rule. Submit a scheduled export request in the same project. Check the cited source. The second request requires fresh decisions and cannot implement scheduling. A different project receives no prior rule.
 
 ## CLI equivalent
 
+Run `factory build` for Qwen3 8B or use `factory build --model qwen3:4b` for Qwen3 4B. Resuming or revising an existing run keeps its original model.
+
 ```powershell
-factory build --model qwen3:4b
+factory build
 factory status
 factory status <run-id>
 factory approve <run-id> <spec-revision>

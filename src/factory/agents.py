@@ -15,8 +15,9 @@ BOUNDARY = (
 )
 
 
-Model = Literal["qwen3:4b", "qwen3:8b", "fixture"]
+Model = Literal["qwen3:8b", "qwen3:4b", "fixture"]
 Mode = Literal["investigate", "specify", "plan", "build", "review", "maintain", "end-to-end"]
+DEFAULT_MODEL: Model = "qwen3:8b"
 MODELS = get_args(Model)
 MODES = get_args(Mode)
 
@@ -25,7 +26,7 @@ class Request(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     project: str = Field(default="documents", pattern=r"^[a-z][a-z0-9-]{0,39}$")
     request: str = Field(default=DEFAULT_REQUEST, min_length=4, max_length=1200)
-    model: Model = "qwen3:4b"
+    model: Model = DEFAULT_MODEL
     mode: Mode = "build"
 
 

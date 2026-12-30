@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .agents import MODELS
+from .agents import DEFAULT_MODEL, MODELS
 from .agents import Request as Work
 from .display_time import readable, stamp, time_zone, zones
 from .flow import Factory
@@ -197,7 +197,7 @@ def app_for(store: Store):
 
     @app.get("/api/catalog", dependencies=guard)
     def catalog():
-        return {"models": MODELS}
+        return {"models": MODELS, "default_model": DEFAULT_MODEL}
 
     @app.get("/api/runs", dependencies=guard)
     def recent():

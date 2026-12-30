@@ -68,6 +68,18 @@ def test_expiration(pair):
     assert client.get("/api/session").status_code == 401
 
 
+def test_console_and_api_model_choices(pair):
+    store, client = pair
+    sign(client, store.invite("operator", operator=True))
+    catalog = client.get("/api/catalog").json()
+    assert catalog["default_model"] == "qwen3:8b"
+    assert {"qwen3:8b", "qwen3:4b", "fixture"} <= set(catalog["models"])
+    assert client.post("/api/runs", json={}).json()["model"] == catalog["default_model"]
+    selected = client.post("/api/runs", json={"model": "qwen3:4b"}).json()
+    assert selected["model"] == "qwen3:4b"
+    assert client.post("/api/runs", json={"model": "unknown"}).status_code == 422
+
+
 def test_owner_workflow_and_export(pair, tmp_path):
     store, client = pair
     assert client.get("/", headers={"host": "unrelated.invalid"}).status_code == 400

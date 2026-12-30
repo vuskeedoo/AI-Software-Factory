@@ -165,12 +165,14 @@ async function operations(){
   page.append(list);
 }
 async function newRun(){
-  epoch++;
+  const v=++epoch,catalog=await api("catalog");
+  if(v!==epoch)return;
   const [projectBox,project]=field("Project","documents");
   const [requestBox,request]=field("What do you want to build?",
     "Export only completed document jobs for the signed-in tenant as CSV.","textarea");
   const model=el("select");
-  for(const name of (await api("catalog")).models) model.append(el("option",name));
+  for(const name of catalog.models) model.append(el("option",name));
+  if(catalog.default_model)model.value=catalog.default_model;
   const label=el("label","Local model · fixture uses scripted responses");
   label.append(model);
   const start=button("Draft specification",async()=>{

@@ -9,7 +9,7 @@ import sys
 
 import httpx
 
-from .agents import DEFAULT_REQUEST, MODELS, MODES, Request
+from .agents import DEFAULT_MODEL, DEFAULT_REQUEST, MODELS, MODES, Request
 from .display_time import readable
 from .gates import cache_dir, tool
 from .store import Conflict, Limits, Store
@@ -34,7 +34,12 @@ def parser():
         task = c.add_parser(name)
         task.add_argument("request", nargs="?", default=DEFAULT_REQUEST)
         task.add_argument("--project", default="documents")
-        task.add_argument("--model", choices=MODELS, default="qwen3:4b")
+        task.add_argument(
+            "--model",
+            choices=MODELS,
+            default=DEFAULT_MODEL,
+            help="Local model, defaults to %(default)s",
+        )
     for name in ("status", "work", "approve", "remember", "release"):
         task = c.add_parser(name)
         task.add_argument("id", nargs="?" if name == "status" else None)
