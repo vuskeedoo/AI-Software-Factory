@@ -312,7 +312,10 @@ function deliveryPanel(panel,r,view){
   if(r.phase==="rolled_back")panel.append(hint("Health check failed. Previous state restored. Promotion stopped."));
   if(!Object.keys(view.actions).length)return;
   if(view.reconcile)panel.append(hint("An operation is pending. Check the target before authorizing a retry of the same operation."));
-  if(record.pending?.observation)panel.append(hint("Installation reported healthy at "+date(record.pending.observation,"ts")+". Promotion remains blocked until verification succeeds."));
+  if(record.pending?.observation){
+    const subject=record.pending.failed ? "Restored release" : "Installation";
+    panel.append(hint(subject+" reported healthy at "+date(record.pending.observation,"ts")+". Final verification is pending. Promotion is blocked."));
+  }
   if(view.actions.publish || view.actions.confirm){
     panel.append(hint("Use the owner CLI to "+(view.actions.publish?"open the GitHub PR after publishing the branch.":"verify the protected GitHub merge.")),
       el("code","factory delivery "+r.id));

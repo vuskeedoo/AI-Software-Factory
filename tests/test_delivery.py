@@ -299,7 +299,8 @@ def test_mapped_checkout_drift_and_unrelated_files(store, candidate):
     assert not workspace._git(app, "branch", "--list", "factory/*")
 
 
-def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch):
+@pytest.mark.parametrize("interruption", ["before_restore", "final_read"])
+def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch, interruption):
     d = Delivery(store)
     apply(d, candidate, "approve", "merge", "dev")
     prior = {**workspace.seed(), "selector.py": sandbox.selector(["complete", "tenant"])}
@@ -350,9 +351,30 @@ def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch):
     assert held["delivery"]["pending"]["observation"]["operation"] == pending["revision"]
     assert set(d.view(candidate)["actions"]) == {"stage"}
     with monkeypatch.context() as patch:
-        patch.setattr(deployments.Local, "install", stop_before_restore)
-        with pytest.raises(Conflict, match="incomplete"):
+        if interruption == "before_restore":
+            patch.setattr(deployments.Local, "install", stop_before_restore)
+            error = "incomplete"
+        else:
+            health = deployments.Local.healthy
+
+            def lost_read(provider):
+                raise OSError("Lost final read after restoration")
+
+            def delay(self, slot):
+                result = health(self, slot)
+                if slot.operation.endswith("-rollback"):
+                    patch.setattr(deployments, "inspect_slot", lost_read)
+                return result
+
+            patch.setattr(deployments.Local, "healthy", delay)
+            error = "blocked promotion"
+        with pytest.raises(Conflict, match=error):
             apply(d, candidate, "stage")
+    if interruption == "final_read":
+        assert store.history(candidate)[-1]["kind"] == "restoration observed, promotion held"
+        assert store.get(candidate)["delivery"]["pending"]["observation"]["operation"].endswith(
+            "-rollback"
+        )
     assert store.get(candidate)["delivery"]["pending"]["failed"]
     monkeypatch.setattr(deployments.Local, "healthy", probe)
     result = apply(Delivery(Store(store.root)), candidate, "stage")

@@ -312,13 +312,13 @@ class Delivery:
                 pending = record.get("pending")
             if pending:
                 outcome = self._finish(rid, pending["revision"])
-                if outcome == "held":
-                    raise Conflict(
-                        "Recorded the observed installation. Forward checks blocked promotion."
-                    )
                 if outcome == "rollback_required":
                     # Commit the observed failure before issuing any compensating write.
-                    self._finish(rid, pending["revision"])
+                    outcome = self._finish(rid, pending["revision"])
+                if outcome == "held":
+                    raise Conflict(
+                        "Final verification blocked promotion. Inspect the recorded destination state before retrying."
+                    )
             if action == "changes":
                 return Factory(self.store).work(rid)
             return self.store.get(rid)
@@ -407,7 +407,8 @@ class Delivery:
             elif action in config.STAGES:
                 outcome = self._deploy(sql, run, settings, pending, guard)
                 if outcome == "held":
-                    save(self.store, sql, run, "installation observed, promotion held", revision)
+                    operation = "restoration" if "failed" in pending else "installation"
+                    save(self.store, sql, run, operation + " observed, promotion held", revision)
                     return outcome
                 if outcome == "rollback_required":
                     save(self.store, sql, run, "rollback required", revision)
