@@ -2,7 +2,7 @@
 
 A local-first engineering platform for taking a feature request from design review to a tested, reviewable change. The goal is to let teams use their own models, infrastructure and deployment tools while keeping control of permissions and releases.
 
-**Local developer preview** · Six roles use LangGraph, Ollama and SQLite to produce a reviewable change to a synthetic document service. Approval checkpoints, the private browser console and three Grafana snapshots work locally. The build target is deliberately narrow. It cannot run arbitrary generated code, push a PR or deploy to a real account.
+**Local developer preview** · Six roles use LangGraph, Ollama and SQLite to change a synthetic document selector. The private console supports review, repair, a local Git merge and health-checked promotions through simulated environments. Three Grafana snapshots show activity. The [delivery guide](docs/delivery.md) explains optional repository, GitHub App, Kubernetes and enterprise adapters. The default installation has no external delivery credentials or targets.
 
 [Run locally](docs/local-factory.md) · [Master specification](docs/specs/spec.md) · [Architecture](docs/architecture/system-design.md) · [Roadmap](docs/roadmap/implementation-roadmap.md) · [Security](SECURITY.md) · [Apache 2.0](LICENSE)
 
@@ -31,7 +31,7 @@ Ask the factory to add a data export to a sample service. It should establish wh
 1. The orchestrator records the acceptance criteria and the decisions behind them.
 2. A builder changes the service in an isolated workspace. A separate reviewer and test author check the result, including an attempt to read another tenant's data.
 3. A failed check sends the change back for repair. A passing change produces a local report with the exact revision, test output and recovery steps.
-4. A human decides whether to merge or promote that revision. A changed revision needs a new decision.
+4. Open **Reviews**. Approve, request a repair or reject the revision. The local merge and each promotion require separate decisions. A changed revision needs fresh verification and approval. After delivery or a verified rollback, you can save a project lesson.
 5. In a new session, ask for scheduled exports. The factory should recall the approved tenant boundary, show its source and ask about the new retention requirements.
 
 The [design goals](docs/design-goals.md) describe how to test memory, isolation and scale.

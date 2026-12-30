@@ -37,6 +37,7 @@ The following day, a new session asks for scheduled exports. The factory cites t
 
 ## Read next
 
+- [Review and delivery requirements](003-review-and-delivery/spec.md) and [operator workflow](../delivery.md)
 - [Enterprise requirements](enterprise-requirements.md) and [deployment profiles](../architecture/deployment-architecture.md)
 - [System design](../architecture/system-design.md), [agents](../architecture/agent-architecture.md) and [memory](../architecture/memory-architecture.md)
 - [Threat model](../security/threat-model.md), [access controls](../security/access-control.md) and [government cloud readiness](../security/government-cloud-readiness.md)

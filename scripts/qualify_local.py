@@ -8,7 +8,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from factory import agents, workspace
+from factory import agents, deployments, sandbox, workspace
+from factory.delivery import Decision, Delivery
 from factory.display_time import readable
 from factory.flow import Factory
 from factory.store import Store
@@ -17,6 +18,58 @@ from factory.store import Store
 def require(ok, message):
     if not ok:
         raise RuntimeError(message)
+
+
+def rehearse_delivery(store, rid):
+    before = store.get(rid)
+    for action, expected in [
+        ("changes", "review_ready"),
+        ("approve", "pr_open"),
+        ("merge", "merged"),
+        ("dev", "dev_healthy"),
+        ("stage", "stage_healthy"),
+        ("prod", "prod_healthy"),
+        ("lesson", "prod_healthy"),
+    ]:
+        # Test decisions only, on this drill's restored synthetic store and local simulator.
+        service = Delivery(Store(store.root))
+        view = service.view(rid)
+        require(
+            not view["github"]
+            and all(d["provider"] == "local" for d in view["destinations"].values()),
+            "Unexpected external destination",
+        )
+        reason = "Evaluate the other predicate first. Retain both." if action == "changes" else ""
+        result = service.decide(
+            rid, Decision(action=action, revision=view["actions"][action], reason=reason)
+        )
+        print(action, result["phase"], store.tokens(rid), flush=True)
+        require(result["phase"] == expected, result.get("error", "Unexpected delivery phase"))
+        if action == "changes":
+            require(before["git"]["head"] != result["git"]["head"], "Stale implementation")
+            require(
+                [v["role"] for v in result["roles"][-4:]]
+                == ["engineer", "platform", "qa", "reviewer"],
+                "Missing recheck",
+            )
+            print(json.dumps(readable(result["scans"], store.zone())), flush=True)
+        if action == "dev":
+            with store.tx() as sql:
+                release = deployments.inspect_slot(
+                    deployments.Local(sql, "documents", "dev")
+                ).release
+            require(release["artifact"] == view["artifact"], "Wrong installed artifact")
+            proof = sandbox.verify(release["files"]["selector.py"])
+            require(proof["passed"], "Dev integration check failed")
+            print("Isolated dev integration", proof, flush=True)
+    receipts = result["delivery"]["receipts"]
+    require([r["stage"] for r in receipts] == ["dev", "stage", "prod"], "Wrong order")
+    require({r["artifact"] for r in receipts} == {view["artifact"]}, "Artifact drift")
+    recalled = Store(store.root).recall("documents")
+    require(
+        len(recalled) == 2 and recalled[0]["id"] == result["delivery"]["lesson"], "Missing lesson"
+    )
+    print("Verified three local receipts and recalled lesson", view["artifact"], flush=True)
 
 
 def drill(root):
@@ -68,7 +121,9 @@ def drill(root):
         [m["source"] for m in later["memory"]] == [rid] and not later["approvals"], "Unsafe recall"
     )
     require(not recovered.recall("another"), "Cross-project recall")
-    print("Recalled one source with no approval. Total %.2fs" % (time.monotonic() - start))
+    print("Recalled one source with no approval.", flush=True)
+    rehearse_delivery(recovered, rid)
+    print("Drill completed in %.2fs" % (time.monotonic() - start))
 
 
 if __name__ == "__main__":
