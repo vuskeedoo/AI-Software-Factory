@@ -310,12 +310,12 @@ function deliveryPanel(panel,r,view){
   if(record.lesson)panel.append(hint("Lesson recorded. Manage active rules in Project memory."));
   if(r.phase==="rejected")panel.append(hint("Rejected. This run has ended."));
   if(r.phase==="rolled_back")panel.append(hint("Health check failed. Previous state restored. Promotion stopped."));
-  if(!Object.keys(view.actions).length)return;
-  if(view.reconcile)panel.append(hint("An operation is pending. Check the target before authorizing a retry of the same operation."));
   if(record.pending?.observation){
     const subject=record.pending.failed ? "Restored release" : "Installation";
     panel.append(hint(subject+" reported healthy at "+date(record.pending.observation,"ts")+". Final verification is pending. Promotion is blocked."));
   }
+  if(!Object.keys(view.actions).length)return;
+  if(view.reconcile)panel.append(hint("An operation is pending. Check the target before authorizing a retry of the same operation."));
   if(view.actions.publish || view.actions.confirm){
     panel.append(hint("Use the owner CLI to "+(view.actions.publish?"open the GitHub PR after publishing the branch.":"verify the protected GitHub merge.")),
       el("code","factory delivery "+r.id));
@@ -342,8 +342,15 @@ function deliveryPanel(panel,r,view){
         await api("runs/"+r.id+"/delivery",{action,revision,reason});
         if(panel.isConnected)await detail(r.id);
       } catch(e) {
+        if(!panel.isConnected)return;
         message.textContent=e.message;
-        actions.replaceChildren(button("Refresh review",()=>detail(r.id),"secondary"));
+        panel.replaceChildren(title("Review and delivery"),message,button("Refresh review",()=>detail(r.id),"secondary"));
+        try {
+          const saved=await api("runs/"+r.id);
+          if(panel.isConnected && saved.delivery)deliveryPanel(panel,saved,{actions:{}});
+        } catch(readError) {
+          if(panel.isConnected)panel.append(hint(readError.message));
+        }
       } finally {actions.inert=false;}
     },action==="reject"?"danger":action==="changes"?"secondary":""));
   }

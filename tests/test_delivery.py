@@ -360,13 +360,13 @@ def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch, inter
             def lost_read(provider):
                 raise OSError("Lost final read after restoration")
 
-            def delay(self, slot):
+            def fail_final_read_after_restore_health(self, slot):
                 result = health(self, slot)
                 if slot.operation.endswith("-rollback"):
                     patch.setattr(deployments, "inspect_slot", lost_read)
                 return result
 
-            patch.setattr(deployments.Local, "healthy", delay)
+            patch.setattr(deployments.Local, "healthy", fail_final_read_after_restore_health)
             error = "blocked promotion"
         with pytest.raises(Conflict, match=error):
             apply(d, candidate, "stage")
