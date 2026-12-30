@@ -14,6 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .access import viewing_deadline
 from .agents import DEFAULT_MODEL, MODELS
 from .agents import Request as Work
+from .delivery import Decision, Delivery, review_snapshot
 from .display_time import readable, stamp, time_zone, zones
 from .flow import Factory
 from .store import Conflict, Limits, Store, actor
@@ -76,7 +77,7 @@ def operator(person=signed_in):
     return person
 
 
-def app_for(store: Store):
+def app_for(store: Store, *, providers=None):
     async def serve_waiting():
         actor.set("queue-worker")
         while True:
@@ -99,6 +100,7 @@ def app_for(store: Store):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store = store
     factory = Factory(store)
+    delivery = Delivery(store, providers)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
@@ -141,7 +143,7 @@ def app_for(store: Store):
 
     def session_info(person):
         if person["role"] == "operator":
-            return {**person, "timezone": store.zone().key}
+            return {**person, "timezone": store.zone().key, "delivery_enabled": True}
         return person
 
     @app.post("/api/session")
@@ -210,7 +212,16 @@ def app_for(store: Store):
 
     @app.get("/api/runs/{rid}", dependencies=guard)
     def detail(rid: str):
-        return display(store.detail(rid))
+        run = store.detail(rid)
+        return display({**run, "review_snapshot": review_snapshot(run)})
+
+    @app.get("/api/runs/{rid}/delivery", dependencies=guard)
+    def review_delivery(rid: str):
+        return display(delivery.view(rid))
+
+    @app.post("/api/runs/{rid}/delivery", dependencies=guard)
+    def decide_delivery(rid: str, body: Decision):
+        return display(delivery.decide(rid, body))
 
     @app.post("/api/runs/{rid}/work", dependencies=guard)
     def advance(rid: str):

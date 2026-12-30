@@ -1,0 +1,410 @@
+"""Human decisions after the independent model review. Never dispatched by a model."""
+
+import json
+import subprocess
+import time
+from dataclasses import asdict
+from typing import Literal
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field
+
+from . import delivery_config as config
+from . import deployments, gates, repository, workspace
+from .budget import profile, read_limits
+from .flow import Factory
+from .github_app import submit_on_github
+from .store import Conflict, fingerprint
+
+READY = {"review_ready", "fixture_verified"}
+PROMOTIONS = {"merged": "dev", "dev_healthy": "stage", "stage_healthy": "prod"}
+FINISHED = {"prod_healthy", "rolled_back"}
+REMOTE_PR = {"publish", "confirm"}
+ERRORS = (
+    OSError,
+    subprocess.SubprocessError,
+    httpx.HTTPError,
+    ValueError,
+    KeyError,
+    TypeError,
+    IndexError,
+)
+
+
+class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    action: Literal[
+        "approve",
+        "changes",
+        "reject",
+        "publish",
+        "merge",
+        "confirm",
+        "dev",
+        "stage",
+        "prod",
+        "lesson",
+    ]
+    revision: str = Field(pattern="^[0-9a-f]{64}$")
+    reason: str = Field(default="", max_length=500)
+
+
+def artifact_files(run):
+    return {**workspace.seed(), "selector.py": run["code"]}
+
+
+def review_snapshot(run):
+    """Bind dashboard controls to the evidence rendered by a separate detail request."""
+    fields = (
+        "id",
+        "project",
+        "phase",
+        "delivery",
+        "model",
+        "approvals",
+        "git",
+        "proof",
+        "negative",
+        "policy",
+        "scans",
+        "code",
+    )
+    return fingerprint({name: run.get(name) for name in fields})
+
+
+def next_actions(run, settings):
+    phase = run["phase"]
+    record = run.get("delivery", {})
+    if record.get("pending"):
+        return [record["pending"]["action"]]
+    if phase in READY:
+        return ["approve", "changes", "reject"]
+    if phase == "approved":
+        return ["publish"]
+    if phase == "pr_open":
+        return ["confirm" if settings.github else "merge"]
+    if phase in PROMOTIONS:
+        return [PROMOTIONS[phase]]
+    if phase in FINISHED and not record.get("lesson"):
+        return ["lesson"]
+    return []
+
+
+def validate_candidate(store, sql, run):
+    store.validate(sql, run)
+    if not (
+        run["target"] == "local"
+        and set(run["approvals"]) == {"spec", "plan"}
+        and run.get("policy") is True
+        and run["negative"]["passed"] is False
+        and run["proof"]["passed"] is True
+        and run["scans"]["trivy"] is True
+        and run["scans"]["checkov"] is True
+        and run.get("next") is None
+    ):
+        raise Conflict("Missing verification or approval")
+    workspace.check_candidate(store, run)
+    if not gates.current(run["code"], run["scans"]):
+        raise Conflict("Verification expired or inputs changed. Rebuild before delivery.")
+
+
+def request_changes(sql, run, reason):
+    cap = read_limits(sql, profile(run, "engineer"))["limits"]["repairs"]
+    if run["repairs"] >= cap:
+        raise Conflict("Repair limit reached. Start a new request.")
+    first = other_filter(run)
+    run.update(
+        feedback={"reason": reason, "first": first},
+        failed_code=run["code"],
+        repairs=run["repairs"] + 1,
+        next="engineer",
+        phase="building",
+    )
+    run.pop("failure", None)
+    Factory.invalidate(run)
+
+
+def other_filter(run):
+    return (
+        "complete"
+        if run["code"].index('row["tenant"]') < run["code"].index('row["status"]')
+        else "tenant"
+    )
+
+
+def save(store, sql, run, kind, detail):
+    sql(
+        "UPDATE runs SET body=?,phase=?,updated=? WHERE id=?",
+        (json.dumps(run), run["phase"], int(time.time()), run["id"]),
+    )
+    store.event(sql, run["id"], kind, detail)
+
+
+def record_lesson(sql, run, revision):
+    record = run["delivery"]
+    uid = fingerprint([run["id"], revision, "lesson"])[:24]
+    sql(
+        "INSERT INTO decisions VALUES (?,?,?,?,?,1,?)",
+        (
+            uid,
+            run["project"],
+            run["id"],
+            revision,
+            record["proposal"],
+            int(time.time()) + 365 * 86400,
+        ),
+    )
+    record["lesson"] = uid
+
+
+class Delivery:
+    def __init__(self, store, providers=None):
+        self.store = store
+        # Remote clients can only be supplied by trusted application bootstrap code.
+        self.providers = providers or {}
+
+    def provider(self, sql, run, dest):
+        if dest.provider == "local":
+            return deployments.Local(sql, run["project"], dest.account)
+        if run["model"] == "fixture":
+            raise Conflict("Scripted runs must use local destinations")
+        factory = self.providers.get((dest.provider, dest.account))
+        if not factory:
+            raise Conflict("Install a trusted client for the configured destination")
+        return factory(run["project"], dest.account)
+
+    def _view(self, sql, run, settings):
+        actions = next_actions(run, settings)
+        if not actions:
+            return {"actions": {}}
+        record = run.get("delivery", {})
+        if settings.github and run["model"] == "fixture":
+            raise Conflict("Scripted runs cannot publish to GitHub")
+        if (
+            run["phase"] in READY
+            or run["phase"] == "approved"
+            or (run["phase"] == "pr_open" and not settings.github)
+        ):
+            source = repository.Repository.resolve(self.store, run, settings.application).identity()
+        else:
+            source = record["source"]
+        artifact = fingerprint(artifact_files(run))
+        evidence = {
+            key: run[key]
+            for key in (
+                "git",
+                "approvals",
+                "proof",
+                "negative",
+                "policy",
+                "scans",
+                "model",
+                "project",
+                "id",
+            )
+        }
+        binding = fingerprint(
+            [artifact, evidence, source, settings.model_dump(mode="json"), config.policy_id()]
+        )
+        if record.get("binding", binding) != binding:
+            raise Conflict(
+                "Reviewed source, evidence or target changed. Rebuild for a new approval."
+            )
+        expires = (int(time.time()) // 3600 + 1) * 3600
+        previous = None
+        action = actions[0]
+        if action in config.STAGES and not record.get("pending"):
+            provider = self.provider(sql, run, settings.destinations[action])
+            previous = asdict(deployments.inspect_slot(provider))
+        state = fingerprint([binding, run["phase"], record, previous, expires])
+        return {
+            "actions": {name: fingerprint([state, name]) for name in actions},
+            "artifact": artifact,
+            "source": source,
+            "binding": binding,
+            "expires": expires,
+            "github": settings.github.repository if settings.github else None,
+            "destinations": settings.model_dump()["destinations"],
+            "change_first": other_filter(run),
+            "reconcile": bool(record.get("pending")),
+            "previous": previous,
+        }
+
+    def view(self, rid):
+        try:
+            with self.store.tx() as sql:
+                config.check_operator(sql)
+                run = self.store.read(sql, rid)
+                view = self._view(sql, run, config.load_profile(self.store, run["project"]))
+                view.pop("previous", None)
+                view["review_snapshot"] = review_snapshot(run)
+                return view
+        except ERRORS as exc:
+            raise Conflict(
+                "Cannot verify delivery inputs. Check repository and destination access."
+            ) from exc
+
+    def decide(self, rid, decision: Decision, *, cli=False):
+        action = decision.action
+        if action in REMOTE_PR and not cli:
+            raise Conflict("Use the owner CLI for GitHub operations")
+        if action in {"changes", "reject"} and not decision.reason:
+            raise Conflict("Explain the change or rejection")
+        try:
+            with self.store.tx() as sql:
+                user = config.check_operator(sql)
+                run = self.store.read(sql, rid)
+                settings = config.load_profile(self.store, run["project"])
+                view = self._view(sql, run, settings)
+                if decision.revision != view["actions"].get(action):
+                    raise Conflict("Stale or invalid action. Refresh the review.")
+                validate_candidate(self.store, sql, run)
+                provider = settings.destinations.get(action)
+                kind = (
+                    provider.provider
+                    if provider
+                    else ("github" if action in REMOTE_PR else "local")
+                )
+                config.authorize(run, action, kind)
+                config.check_operator(sql)
+                if time.time() >= view["expires"]:
+                    raise Conflict("Review expired. Refresh the decision.")
+                record = run.setdefault("delivery", {"decisions": [], "receipts": []})
+                record["decisions"].append(
+                    {
+                        **decision.model_dump(),
+                        "actor": user,
+                        "ts": int(time.time()),
+                        "expires": view["expires"],
+                        "head": run["git"]["head"],
+                        "artifact": view["artifact"],
+                        "binding": view["binding"],
+                    }
+                )
+                if record.get("pending"):
+                    # Renew authorization, retaining the original operation key and prior state.
+                    record["pending"]["expires"] = view["expires"]
+                else:
+                    self._begin(sql, run, settings, view, decision)
+                save(self.store, sql, run, "decision " + action, decision.revision)
+                pending = record.get("pending")
+            if pending:
+                self._finish(rid, pending["revision"])
+            if action == "changes":
+                return Factory(self.store).work(rid)
+            return self.store.get(rid)
+        except ERRORS as exc:
+            raise Conflict(
+                "Delivery incomplete. Inspect the decision and reconcile any pending operation."
+            ) from exc
+
+    def _begin(self, sql, run, settings, view, decision):
+        record = run["delivery"]
+        action = decision.action
+        if action == "changes":
+            request_changes(sql, run, decision.reason)
+        elif action == "reject":
+            run["phase"] = "rejected"
+        elif action == "approve":
+            source = repository.Repository.resolve(self.store, run, settings.application)
+            if source.identity() != view["source"]:
+                raise Conflict("Application changed during approval")
+            pr = source.stage(self.store, run, decision.revision)
+            record.update(
+                pr=pr,
+                source=view["source"],
+                artifact=view["artifact"],
+                binding=view["binding"],
+                github=view["github"],
+                destinations=view["destinations"],
+            )
+            run["phase"] = "approved" if settings.github else "pr_open"
+        elif action == "lesson":
+            record_lesson(sql, run, decision.revision)
+        else:
+            record["pending"] = {
+                "action": action,
+                "revision": decision.revision,
+                "expires": view["expires"],
+                "before": view["previous"],
+            }
+
+    def _finish(self, rid, revision):
+        # The single-use intent is durable before any destination write. Reentry reads receipts.
+        with self.store.tx() as sql:
+            config.check_operator(sql)
+            run = self.store.read(sql, rid)
+            record = run["delivery"]
+            pending = record.get("pending")
+            if not pending or pending["revision"] != revision:
+                raise Conflict("This operation has already completed")
+            settings = config.load_profile(self.store, run["project"])
+            self._view(sql, run, settings)
+            validate_candidate(self.store, sql, run)
+            config.check_operator(sql)
+            action = pending["action"]
+            pr = record["pr"]
+            if action in config.STAGES:
+                self._deploy(sql, run, settings, pending)
+            else:
+                if time.time() >= pending["expires"]:
+                    raise Conflict(
+                        "Submission approval expired. Inspect the destination and retry."
+                    )
+                if action == "merge":
+                    repository.merge_local(self.store, pr, run["code"])
+                    pr["merged"] = pr["head"]
+                    run["phase"] = "merged"
+                elif action == "publish":
+                    pr["number"] = submit_on_github(self.store, run, settings.github)
+                    run["phase"] = "pr_open"
+                elif action == "confirm":
+                    pr["merged"] = submit_on_github(self.store, run, settings.github, confirm=True)
+                    run["phase"] = "merged"
+            del record["pending"]
+            save(self.store, sql, run, run["phase"], revision)
+
+    def _deploy(self, sql, run, settings, pending):
+        record = run["delivery"]
+        repository.verify_export(self.store, record["pr"], run["code"], merged=not settings.github)
+        stage = pending["action"]
+        dest = settings.destinations[stage]
+        files = artifact_files(run)
+        if record["artifact"] != fingerprint(files):
+            raise Conflict("Artifact has changed")
+        for earlier in record["receipts"]:
+            previous = self.provider(sql, run, settings.destinations[earlier["stage"]])
+            actual = deployments.inspect_slot(previous)
+            if actual.release != {
+                "operation": earlier["operation"],
+                "artifact": record["artifact"],
+                "files": files,
+            } or not previous.healthy(actual.release):
+                raise Conflict("Previously verified deployment changed or became unhealthy")
+        provider = self.provider(sql, run, dest)
+        release = {"operation": pending["revision"], "artifact": record["artifact"], "files": files}
+        config.check_operator(sql)
+        result = deployments.reconcile(
+            provider, pending, release, can_install=time.time() < pending["expires"]
+        )
+        record["receipts"].append(
+            {
+                **dest.model_dump(),
+                "stage": stage,
+                "operation": pending["revision"],
+                "artifact": record["artifact"],
+                "outcome": result,
+                "ts": int(time.time()),
+            }
+        )
+        if result == "rolled_back":
+            run["phase"] = "rolled_back"
+            record["proposal"] = (
+                f"Recheck {stage} health before promotion. A {dest.provider} rehearsal required rollback."
+            )
+        else:
+            run["phase"] = stage + "_healthy"
+            if stage == "prod":
+                record["proposal"] = (
+                    "Verify tenant isolation and completion before promoting the same tested export through each environment."
+                )

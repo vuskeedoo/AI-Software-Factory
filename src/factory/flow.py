@@ -209,8 +209,15 @@ class Factory:
 
     def engineer(self, run):
         context = {"requirement": run["boundary"], "last_failure": run.get("failure", "")}
+        feedback = run.get("feedback")
+        if feedback:
+            context["review_feedback"] = feedback
         response = agents.invoke(self.store, run, "engineer", context)
-        code = sandbox.selector(response.filters)
+        filters = response.filters
+        if feedback and set(filters) == {"tenant", "complete"}:
+            # Honor the selected evaluation order without accepting free-form code.
+            filters = sorted(filters, key=lambda name: name != feedback["first"])
+        code = sandbox.selector(filters)
         if code == run.get("failed_code"):
             raise Conflict("Identical failed proposal. Human review required.")
         run["proposal"] = code

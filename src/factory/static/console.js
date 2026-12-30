@@ -91,6 +91,7 @@ function enter(user){
   const items=user.role==="operator"
     ? [["Operations",operations],["New request",newRun],["Budgets",budgets],["Guest access",guests],["Time zone",timeZoneSettings],["Demo replay",replay]]
     : [["Demo replay",replay]];
+  if(user.delivery_enabled)items.splice(1,0,["Reviews",reviews]);
   byId("nav").replaceChildren(...items.map(([label,action])=>button(label,async()=>{
     for(const node of byId("nav").children) node.classList.toggle("current",node.textContent===label);
     await action();
@@ -154,6 +155,17 @@ async function operations(){
     hint("Local work queue · most recent 100 requests"),
     box("stats",stat("Runs",rows.length),stat("Decisions",rows.filter(r=>["spec","plan"].includes(r.phase)).length),
         stat("Review ready",rows.filter(r=>r.phase==="review_ready").length)),title("Recent work"));
+  page.append(runList(rows));
+}
+async function reviews(){
+  const v=++epoch,rows=await api("runs");
+  if(v!==epoch)return;
+  const ready=rows.filter(r=>["review_ready","fixture_verified"].includes(r.phase));
+  const delivery=rows.filter(r=>["approved","pr_open","merged","dev_healthy","stage_healthy","prod_healthy","rolled_back","rejected"].includes(r.phase));
+  page.replaceChildren(heading("Reviews"),hint("Review code, verify the destination and decide one step at a time. Showing the latest 100 requests."),
+    title("Awaiting a decision · "+ready.length),runList(ready),title("Delivery history · "+delivery.length),runList(delivery));
+}
+function runList(rows){
   const list=box("list");
   if (!rows.length) list.append(box("row",hint("No requests yet. Start a synthetic document export or watch the demo.")));
   for (const r of rows){
@@ -162,7 +174,7 @@ async function operations(){
       badge(r.phase.replaceAll("_"," "),r.phase==="paused"));
     list.append(b);
   }
-  page.append(list);
+  return list;
 }
 async function newRun(){
   const v=++epoch,catalog=await api("catalog");
@@ -238,6 +250,18 @@ async function detail(id){
     page.append(box("card",title("Review evidence"),details("Local change",r.git.patch,true),
       details("Verification",JSON.stringify({commit:r.git.head,negative:r.negative,candidate:r.proof,scans,policy:r.policy},null,2),true)));
   }
+  if(person?.delivery_enabled && (r.delivery || ["fixture_verified","review_ready"].includes(state))){
+    const panel=box("card delivery",title("Review and delivery"));
+    page.append(panel);
+    try {
+      const view=await api(path+"/delivery");
+      if(v!==epoch)return;
+      if(view.review_snapshot!==r.review_snapshot)throw Error("This run changed. Refresh before deciding.");
+      deliveryPanel(panel,r,view);
+    } catch(e) {
+      panel.append(hint(e.message),button("Refresh review",()=>detail(id),"secondary"));
+    }
+  }
   const roles=box("card",title("Agent handoffs"));
   for(const item of r.roles) roles.append(details(item.role+" · "+item.ms+" ms",item.summary));
   page.append(roles);
@@ -249,9 +273,68 @@ async function detail(id){
   },"secondary"));
   const rules=await api("memory/"+encodeURIComponent(r.project));
   if(v!==epoch)return;
-  for (const rule of rules) memory.append(box("row",box("",el("code","Source "+rule.source),hint("Expires "+date(rule,"expires"))),
+  for (const rule of rules) memory.append(box("row",box("",el("code","Source "+rule.source),hint(rule.rule),hint("Expires "+date(rule,"expires"))),
     button("Retire",async()=>{await api("retire/"+rule.id,{}); await detail(id);},"secondary")));
   page.append(memory);
+}
+function deliveryPanel(panel,r,view){
+  const record=r.delivery || {},pr=record.pr;
+  const labels={approve:"Approve",changes:"Request changes",reject:"Reject",merge:"Merge local PR",
+    dev:"Deploy to dev",stage:"Promote to stage",prod:"Promote to prod",lesson:"Save lesson"};
+  const source=view.source || record.source, target=view.github || record.github || "Private local mirror";
+  const destinations=view.destinations || record.destinations || {};
+  if(source)panel.append(hint(target+" · "+source.path),el("code","Base "+source.base+"\nArtifact "+(view.artifact || record.artifact)));
+  if(pr)panel.append(details(pr.number?"GitHub PR #"+pr.number:"Application branch",pr.branch+"\nHead "+pr.head+(pr.merged?"\nMerged "+pr.merged:""),true));
+  const stages=box("stats");
+  for(const stage of ["dev","stage","prod"]){
+    const dest=destinations[stage];
+    if(!dest)continue;
+    const receipt=record.receipts?.find(x=>x.stage===stage);
+    stages.append(box("stat",el("small",stage+" · "+dest.provider),el("h3",dest.account),
+      badge(receipt?.outcome.replaceAll("_"," ") || "Pending",receipt?.outcome==="rolled_back"),
+      receipt ? hint(date(receipt,"ts")) : el("span")));
+  }
+  if(stages.children.length)panel.append(stages);
+  if(record.decisions?.length)panel.append(details("Decision history",record.decisions.map(d=>
+    date(d,"ts")+"  "+d.actor+" · "+d.action+"\n"+d.head+(d.reason?"\n"+d.reason:"")).join("\n\n")));
+  if(record.proposal)panel.append(title("Project lesson"),hint(record.proposal));
+  if(record.lesson)panel.append(hint("Lesson recorded. Manage active rules in Project memory."));
+  if(r.phase==="rejected")panel.append(hint("Rejected. This run has ended."));
+  if(r.phase==="rolled_back")panel.append(hint("Health check failed. Previous state restored. Promotion stopped."));
+  if(!Object.keys(view.actions).length)return;
+  if(view.reconcile)panel.append(hint("An operation is pending. Check the target before authorizing a retry of the same operation."));
+  if(view.actions.publish || view.actions.confirm){
+    panel.append(hint("Use the owner CLI to "+(view.actions.publish?"open the GitHub PR after publishing the branch.":"verify the protected GitHub merge.")),
+      el("code","factory delivery "+r.id));
+    return;
+  }
+  const [noteBox,note]=field("Review note · required for changes or rejection","","textarea");
+  note.maxLength=500;
+  if(view.actions.approve)panel.append(hint("Approval prepares the selector change in a private Git copy. Request changes to check "+
+    (view.change_first==="complete"?"completion":"tenant")+" first and repeat verification. Start a new request for other changes."),noteBox);
+  panel.append(hint("Decision expires "+date(view,"expires")));
+  const actions=box("actions"),message=hint("");
+  message.setAttribute("role","status");
+  for(const [action,revision] of Object.entries(view.actions)){
+    const dest=destinations[action],label=labels[action];
+    if(!label)continue;
+    const where=dest ? dest.provider+" / "+dest.account : action==="lesson" ? r.project : target;
+    actions.append(button((view.reconcile?"Retry · ":"")+label,async()=>{
+      const reason=note.value.trim();
+      if(["changes","reject"].includes(action) && !reason){note.focus();message.textContent="Enter a review note first.";return;}
+      if(!window.confirm(label+" · "+where+" · "+r.git.head.slice(0,12)+"?"))return;
+      actions.inert=true;
+      message.textContent=action==="changes"?"Rebuilding and checking the new revision…":"Verifying the decision…";
+      try {
+        await api("runs/"+r.id+"/delivery",{action,revision,reason});
+        if(panel.isConnected)await detail(r.id);
+      } catch(e) {
+        message.textContent=e.message;
+        actions.replaceChildren(button("Refresh review",()=>detail(r.id),"secondary"));
+      } finally {actions.inert=false;}
+    },action==="reject"?"danger":action==="changes"?"secondary":""));
+  }
+  panel.append(actions,message);
 }
 async function budgets(scope=""){
   const query="?scope="+encodeURIComponent(scope);

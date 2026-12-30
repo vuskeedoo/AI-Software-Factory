@@ -25,6 +25,11 @@ def parser():
     c.add_parser("logs", help="Show operator events or a run's history").add_argument(
         "id", nargs="?", default="operator"
     )
+    delivery = c.add_parser("delivery", help="Inspect the current review or apply one decision")
+    delivery.add_argument("id")
+    delivery.add_argument("action", nargs="?")
+    delivery.add_argument("revision", nargs="?")
+    delivery.add_argument("--reason", default="")
     for name in ("init", "doctor", "login"):
         c.add_parser(name)
     start = c.add_parser("start")
@@ -92,6 +97,14 @@ def run(args, store):
         return {"timezone": zone.key}
     if name == "logs":
         return store.history(args.id)
+    if name == "delivery":
+        from .delivery import Decision, Delivery
+
+        delivery = Delivery(store)
+        if not args.action:
+            return delivery.view(args.id)
+        decision = Decision(action=args.action, revision=args.revision, reason=args.reason)
+        return delivery.decide(args.id, decision, cli=True)
     if name == "init":
         return {"home": str(store.root), **store.config()}
     if name == "doctor":
@@ -156,7 +169,9 @@ def run(args, store):
     if name == "remember":
         return {"decision": store.remember(args.id, args.revision)}
     if name == "release":
-        raise Conflict("This local build stops at review. No release target is configured.")
+        raise Conflict(
+            "Direct release is disabled. Inspect the next decision with factory delivery."
+        )
     from .flow import Factory
 
     factory = Factory(store)

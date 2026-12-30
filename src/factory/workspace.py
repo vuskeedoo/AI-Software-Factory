@@ -11,7 +11,11 @@ from .store import Conflict, fingerprint
 
 
 def _git(path, *args):
-    safe_env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
+    safe_env = {
+        key: val
+        for key, val in os.environ.items()
+        if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME"}
+    }
     safe_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
     return subprocess.run(
         [

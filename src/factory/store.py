@@ -23,6 +23,7 @@ def home():
 
 
 SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS environments(slot TEXT PRIMARY KEY, version INTEGER, body TEXT)",
     "CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS worker_slots(run TEXT PRIMARY KEY,scope TEXT)",
     "CREATE TABLE IF NOT EXISTS profiles(version INTEGER PRIMARY KEY, scope TEXT, body TEXT)",
