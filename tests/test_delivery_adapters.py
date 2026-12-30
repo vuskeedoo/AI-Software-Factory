@@ -12,6 +12,30 @@ from factory.github_app import GitHubApp, GitHubTarget
 from factory.store import Conflict, fingerprint
 
 
+def permit():
+    pass
+
+
+def expired():
+    raise Conflict("Approval expired during preflight")
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        {"result": [{"expressions": [{"value": True}]}]},
+        {"result": [{"expressions": [{"value": True, "text": "some.other.policy"}]}]},
+        {"result": [{"expressions": {"value": True}}]},
+        {"result": None},
+        {"errors": None},
+    ],
+)
+def test_invalid_delivery_policy_evidence(monkeypatch, report):
+    monkeypatch.setattr(delivery_config.gates, "_json", lambda *_: (report, 0))
+    with pytest.raises(Conflict, match="policy"):
+        delivery_config.authorize({"model": "fixture"}, "approve", "local")
+
+
 def test_application_pr_protection_and_exact_merge(monkeypatch):
     target = GitHubTarget(repository="demo/application", repository_id=5, app="review-only")
     pr = {"branch": "factory/test", "head": "a" * 40, "base": "b" * 40, "tree": "c" * 40}
@@ -22,6 +46,7 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
         "default_branch": "main",
         "pull_request_creation_policy": "collaborators_only",
         "allow_auto_merge": False,
+        "allow_merge_commit": True,
     }
     reviews = {"required_approving_review_count": 1, "dismiss_stale_reviews": True}
     rules = {
@@ -43,6 +68,13 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
     }
     commit = {"tree": {"sha": pr["tree"]}, "parents": [{"sha": pr["base"]}, {"sha": pr["head"]}]}
     main = {"commit": {"sha": pr["base"]}}
+    approval = {
+        "state": "APPROVED",
+        "user": {"id": 8, "type": "User", "login": "maintainer"},
+        "commit_id": pr["head"],
+        "author_association": "OWNER",
+        "submitted_at": "2025-12-31T23:50:00Z",
+    }
     refs = {
         "": repo,
         "/branches/main/protection": rules,
@@ -50,6 +82,7 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
         "/branches/main": main,
         "/branches/factory%2Ftest": {"commit": {"sha": pr["head"]}},
         "/pulls/7": item,
+        "/pulls/7/reviews?per_page=100": [approval],
         "/git/commits/" + sha: commit,
     }
 
@@ -95,25 +128,32 @@ def test_application_pr_protection_and_exact_merge(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setitem(obj, key, value)
             with pytest.raises(Conflict):
-                app.open(pr)
+                app.open(pr, guard=permit)
+    with pytest.raises(Conflict, match="expired"):
+        app.open(pr, guard=expired)
     assert not matches
     with pytest.raises(httpx.ReadTimeout):
-        app.open(pr)
-    pr["number"] = app.open(pr)
+        app.open(pr, guard=permit)
+    pr["number"] = app.open(pr, guard=permit)
     assert pr["number"] == 7 and len(matches) == 1
     with pytest.raises(Conflict, match="Waiting"):
         app.confirm(pr)
     item["state"] = "closed"
     with pytest.raises(Conflict, match="closed"):
-        app.open(pr)
+        app.open(pr, guard=permit)
     main["commit"]["sha"] = sha
-    item.update(merged_at="2026-01-01T00:00:00Z", merge_commit_sha=sha)
+    item.update(merged=True, merged_at="2026-01-01T00:00:00Z", merge_commit_sha=sha)
     assert app.confirm(pr) == sha
     for obj, key, value in [
         (commit, "parents", [{"sha": pr["head"]}]),
         (commit["tree"], "sha", "different"),
         (item["user"], "login", "other"),
         (main["commit"], "sha", pr["base"]),
+        (approval, "state", "DISMISSED"),
+        (approval, "commit_id", pr["base"]),
+        (approval, "submitted_at", "2026-01-02T00:00:00Z"),
+        (approval["user"], "type", "Bot"),
+        (refs, "/pulls/7/reviews?per_page=100", []),
     ]:
         with monkeypatch.context() as patch:
             patch.setitem(obj, key, value)
@@ -134,6 +174,7 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
     desired = {"operation": "new", "files": files, "artifact": fingerprint(files)}
     old = {**desired, "operation": "old"}
     state = [old]
+    receipts = ["old"]
     report = {"stale": False}
 
     def handle(request):
@@ -141,7 +182,7 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
         version = str(len(state))
         if request.url.path == path + ("-health" if kube else "/health"):
             healthy = not failure or current == old
-            operation = "delayed" if report["stale"] else current["operation"]
+            operation = "delayed" if report["stale"] else receipts[-1]
             if kube:
                 return httpx.Response(
                     200, json={"data": {"ready": str(healthy).lower(), "operation": operation}}
@@ -154,23 +195,27 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
                     200,
                     json={
                         "metadata": {"resourceVersion": version},
-                        "data": {"release": json.dumps(current)},
+                        "data": {"release": json.dumps(current), "factoryOperation": receipts[-1]},
                     },
                 )
             return httpx.Response(
-                200, headers={"ETag": '"' + version + '"'}, json={"release": current}
+                200,
+                headers={"ETag": '"' + version + '"'},
+                json={"release": current, "operation": receipts[-1]},
             )
         body = json.loads(request.content)
         if kube:
             assert request.method == "PATCH" and body["metadata"]["resourceVersion"] == version
             assert request.headers["Content-Type"] == "application/merge-patch+json"
             state.append(json.loads(body["data"]["release"]))
+            receipts.append(body["data"]["factoryOperation"])
         else:
             assert request.method == "PUT" and request.headers["If-Match"] == '"' + version + '"'
             assert request.headers["Idempotency-Key"] == (
                 "new" if current == old else "new-rollback"
             )
             state.append(body["release"])
+            receipts.append(request.headers["Idempotency-Key"])
         if len(state) == 2:
             raise httpx.ReadTimeout("lost install acknowledgement")
         return httpx.Response(200)
@@ -181,20 +226,34 @@ def test_release_cas_lost_response_and_rollback(kind, failure):
         provider = kind(client, "documents", "test-dev")
         pending = {"before": asdict(provider.read())}
         with pytest.raises(Conflict, match="expired"):
-            deployments.reconcile(provider, pending, desired, can_install=False)
+            deployments.reconcile(provider, pending, desired, guard=expired)
+        state.append(old)
+        with pytest.raises(Conflict, match="Unknown"):
+            deployments.reconcile(provider, pending, desired, guard=permit)
+        state.pop()
         with pytest.raises(httpx.ReadTimeout):
-            deployments.reconcile(provider, pending, desired, can_install=True)
+            deployments.reconcile(provider, pending, desired, guard=permit)
         report["stale"] = True
         with pytest.raises(Conflict, match="Waiting"):
-            deployments.reconcile(provider, pending, desired, can_install=False)
+            deployments.reconcile(provider, pending, desired, guard=expired)
         assert state == [old, desired]
         report["stale"] = False
-        outcome = deployments.reconcile(provider, pending, desired, can_install=False)
+        outcome = deployments.reconcile(provider, pending, desired, guard=expired)
+        if failure:
+            assert outcome == "rollback_required" and pending["failed"]["operation"] == "new"
+            # An interruption followed by a green report must never revive a failed release.
+            failure = False
+            outcome = deployments.reconcile(provider, pending, desired, guard=permit)
+            assert deployments.reconcile(provider, pending, desired, guard=expired) == "rolled_back"
+            receipts[-1] = "unrelated"
+            with pytest.raises(Conflict, match="Unknown"):
+                deployments.reconcile(provider, pending, desired, guard=permit)
+            failure = True
         assert outcome == ("rolled_back" if failure else "healthy")
         assert state == ([old, desired, old] if failure else [old, desired])
         state.append({**desired, "operation": "another"})
         with pytest.raises(Conflict, match="Unknown"):
-            deployments.reconcile(provider, pending, desired, can_install=True)
+            deployments.reconcile(provider, pending, desired, guard=permit)
         assert state[-1]["operation"] == "another"
 
 

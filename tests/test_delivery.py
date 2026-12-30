@@ -2,10 +2,20 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
-from factory import agents, delivery_config, deployments, gates, repository, sandbox, workspace
+from factory import (
+    agents,
+    delivery,
+    delivery_config,
+    deployments,
+    gates,
+    repository,
+    sandbox,
+    workspace,
+)
 from factory.cli import parser
 from factory.cli import run as cli
 from factory.delivery import Decision, Delivery
@@ -122,6 +132,11 @@ def test_api_privileges_race_and_rejection(store, candidate, client, sign_in):
     assert client.post(path, json=choice.model_dump()).status_code == 409
     assert store.history(candidate)[-1]["actor"] == owner["id"]
     assert store.get(candidate)["proof"]["passed"]
+    rejected = store.get(candidate)["delivery"]["decisions"][-1]
+    assert (
+        rejected["source"]["path"] == "selector.py"
+        and rejected["destinations"]["stage"]["account"] == "stage"
+    )
     store.revoke(owner["id"])
     assert client.post(path, json=choice.model_dump()).status_code == 401
 
@@ -145,12 +160,39 @@ def test_resume_after_local_ref_update_via_cli(store, candidate, monkeypatch):
     def command(*args):
         return cli(parser().parse_args(["delivery", candidate, *args]), Store(store.root))
 
+    stage = repository.Repository.stage
+
+    def interrupt_stage(*args, **kwargs):
+        stage(*args, **kwargs)
+        raise OSError("Lost staging acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository.Repository, "stage", interrupt_stage)
+        with pytest.raises(Conflict, match="incomplete"):
+            command("approve", command()["actions"]["approve"])
+    assert command()["reconcile"]
+    assert len(list((store.root / "exports").glob("*.git"))) == 1
     command("approve", command()["actions"]["approve"])
+    assert len(list((store.root / "exports").glob("*.git"))) == 1
     original = command()["actions"]["merge"]
     merge = repository.merge_local
 
-    def interrupt(*args):
-        merge(*args)
+    deadline = command()["expires"]
+    with monkeypatch.context() as patch:
+
+        def slow_preflight(*args, **kwargs):
+            patch.setattr(delivery, "time", SimpleNamespace(time=lambda: deadline))
+            merge(*args, **kwargs)
+
+        patch.setattr(repository, "merge_local", slow_preflight)
+        with pytest.raises(Conflict, match="expired"):
+            command("merge", original)
+    run = store.get(candidate)
+    repository.verify_export(store, run["delivery"]["pr"], run["code"])
+    original = command()["actions"]["merge"]
+
+    def interrupt(*args, **kwargs):
+        merge(*args, **kwargs)
         raise OSError("Lost local merge acknowledgement")
 
     with monkeypatch.context() as patch:
@@ -165,7 +207,7 @@ def test_resume_after_local_ref_update_via_cli(store, candidate, monkeypatch):
     pr = result["delivery"]["pr"]
     assert pr["head"] == pr["merged"]
     assert "pending" not in result["delivery"]
-    assert len(result["delivery"]["decisions"]) == 3
+    assert len(result["delivery"]["decisions"]) == 5
 
 
 def test_stale_decisions_and_repair_limit(store, candidate, monkeypatch):
@@ -234,9 +276,24 @@ def test_failed_health_rolls_back_and_stops(store, candidate, monkeypatch):
     monkeypatch.setattr(
         deployments.Local,
         "healthy",
-        lambda self, r: probe(self, r) and (self.key != "documents/stage" or r == old),
+        lambda self, slot: (
+            probe(self, slot) and (self.key != "documents/stage" or slot.release == old)
+        ),
     )
-    result = apply(d, candidate, "stage")
+    install = deployments.Local.install
+
+    def stop_before_restore(self, expected, desired, operation):
+        if operation.endswith("-rollback"):
+            raise OSError("Simulated interruption before rollback")
+        return install(self, expected, desired, operation)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(deployments.Local, "install", stop_before_restore)
+        with pytest.raises(Conflict, match="incomplete"):
+            apply(d, candidate, "stage")
+    assert store.get(candidate)["delivery"]["pending"]["failed"]
+    monkeypatch.setattr(deployments.Local, "healthy", probe)
+    result = apply(Delivery(Store(store.root)), candidate, "stage")
     assert result["phase"] == "rolled_back"
     assert set(d.view(candidate)["actions"]) == {"lesson"}
     with store.tx() as sql:

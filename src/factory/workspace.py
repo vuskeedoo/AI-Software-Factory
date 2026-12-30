@@ -10,30 +10,44 @@ from .sandbox import ASSETS, selector
 from .store import Conflict, fingerprint
 
 
-def _git(path, *args):
+def git_environment():
     safe_env = {
         key: val
         for key, val in os.environ.items()
         if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME"}
     }
-    safe_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    safe_env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_ALLOW_PROTOCOL="file",
+    )
+    return safe_env
+
+
+def git_command(*args):
+    return [
+        "git",
+        "-c",
+        "core.hooksPath=" + os.devnull,
+        "-c",
+        "user.email=factory@example.invalid",
+        "-c",
+        "user.name=Local factory",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.fsmonitor=false",
+        *args,
+    ]
+
+
+def _git(path, *args):
     return subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.hooksPath=" + os.devnull,
-            "-c",
-            "user.email=factory@example.invalid",
-            "-c",
-            "user.name=Local factory",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.fsmonitor=false",
-            *args,
-        ],
+        git_command(*args),
         cwd=path,
-        env=safe_env,
+        env=git_environment(),
         check=True,
         capture_output=True,
         encoding="utf8",

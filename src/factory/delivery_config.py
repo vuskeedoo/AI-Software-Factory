@@ -84,9 +84,20 @@ def authorize(run, action, target):
             [*gates.tool("opa"), "eval", "--format", "json", "-d", str(POLICY), query],
             POLICY.parent,
         )
-        if status == 0 and not data.get("errors") and len(data["result"]) == 1:
-            expressions = data["result"][0]["expressions"]
-            if len(expressions) == 1 and expressions[0]["value"] is True:
+        rows = data["result"]
+        if (
+            status == 0
+            and data.get("errors", []) == []
+            and isinstance(rows, list)
+            and len(rows) == 1
+        ):
+            expressions = rows[0]["expressions"]
+            if (
+                isinstance(expressions, list)
+                and len(expressions) == 1
+                and expressions[0]["text"] == query
+                and expressions[0]["value"] is True
+            ):
                 return
     except gates.ERRORS + (IndexError,):
         pass

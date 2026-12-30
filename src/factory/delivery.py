@@ -10,7 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import delivery_config as config
-from . import deployments, gates, repository, workspace
+from . import deployments, gates, repository, sandbox, workspace
 from .budget import profile, read_limits
 from .flow import Factory
 from .github_app import submit_on_github
@@ -125,11 +125,10 @@ def request_changes(sql, run, reason):
 
 
 def other_filter(run):
-    return (
-        "complete"
-        if run["code"].index('row["tenant"]') < run["code"].index('row["status"]')
-        else "tenant"
-    )
+    for first, second in (("tenant", "complete"), ("complete", "tenant")):
+        if run["code"] == sandbox.selector([first, second]):
+            return second
+    raise Conflict("Expected the verified tenant and completion filters")
 
 
 def save(store, sql, run, kind, detail):
@@ -279,17 +278,23 @@ class Delivery:
                         "head": run["git"]["head"],
                         "artifact": view["artifact"],
                         "binding": view["binding"],
+                        "source": view["source"],
+                        "github": view["github"],
+                        "destinations": view["destinations"],
                     }
                 )
                 if record.get("pending"):
                     # Renew authorization, retaining the original operation key and prior state.
                     record["pending"]["expires"] = view["expires"]
                 else:
-                    self._begin(sql, run, settings, view, decision)
+                    self._begin(sql, run, view, decision)
                 save(self.store, sql, run, "decision " + action, decision.revision)
                 pending = record.get("pending")
             if pending:
-                self._finish(rid, pending["revision"])
+                outcome = self._finish(rid, pending["revision"])
+                if outcome == "rollback_required":
+                    # Commit the observed failure before issuing any compensating write.
+                    self._finish(rid, pending["revision"])
             if action == "changes":
                 return Factory(self.store).work(rid)
             return self.store.get(rid)
@@ -298,35 +303,29 @@ class Delivery:
                 "Delivery incomplete. Inspect the decision and reconcile any pending operation."
             ) from exc
 
-    def _begin(self, sql, run, settings, view, decision):
+    def _begin(self, sql, run, view, decision):
         record = run["delivery"]
         action = decision.action
         if action == "changes":
             request_changes(sql, run, decision.reason)
         elif action == "reject":
             run["phase"] = "rejected"
-        elif action == "approve":
-            source = repository.Repository.resolve(self.store, run, settings.application)
-            if source.identity() != view["source"]:
-                raise Conflict("Application changed during approval")
-            pr = source.stage(self.store, run, decision.revision)
-            record.update(
-                pr=pr,
-                source=view["source"],
-                artifact=view["artifact"],
-                binding=view["binding"],
-                github=view["github"],
-                destinations=view["destinations"],
-            )
-            run["phase"] = "approved" if settings.github else "pr_open"
         elif action == "lesson":
             record_lesson(sql, run, decision.revision)
         else:
+            if action == "approve":
+                record.update(
+                    {
+                        key: view[key]
+                        for key in ("source", "artifact", "binding", "github", "destinations")
+                    }
+                )
             record["pending"] = {
                 "action": action,
                 "revision": decision.revision,
                 "expires": view["expires"],
                 "before": view["previous"],
+                "policy": config.policy_id(),
             }
 
     def _finish(self, rid, revision):
@@ -341,30 +340,48 @@ class Delivery:
             settings = config.load_profile(self.store, run["project"])
             self._view(sql, run, settings)
             validate_candidate(self.store, sql, run)
-            config.check_operator(sql)
+
+            def guard():
+                if (
+                    settings != config.load_profile(self.store, run["project"])
+                    or pending["policy"] != config.policy_id()
+                ):
+                    raise Conflict("Delivery configuration changed during preflight")
+                self.store.check_sources(sql, run)
+                config.check_operator(sql)
+                if "failed" not in pending and time.time() >= pending["expires"]:
+                    raise Conflict("Delivery approval expired. Inspect the destination and retry.")
+
             action = pending["action"]
-            pr = record["pr"]
-            if action in config.STAGES:
-                self._deploy(sql, run, settings, pending)
+            if action == "approve":
+                source = repository.Repository.resolve(self.store, run, settings.application)
+                if source.identity() != record["source"]:
+                    raise Conflict("Application changed during approval")
+                guard()
+                record["pr"] = source.stage(self.store, run, revision, guard=guard)
+                run["phase"] = "approved" if settings.github else "pr_open"
+            elif action in config.STAGES:
+                if self._deploy(sql, run, settings, pending, guard) == "rollback_required":
+                    save(self.store, sql, run, "rollback required", revision)
+                    return "rollback_required"
             else:
-                if time.time() >= pending["expires"]:
-                    raise Conflict(
-                        "Submission approval expired. Inspect the destination and retry."
-                    )
+                pr = record["pr"]
                 if action == "merge":
-                    repository.merge_local(self.store, pr, run["code"])
+                    repository.merge_local(self.store, pr, run["code"], guard=guard)
                     pr["merged"] = pr["head"]
                     run["phase"] = "merged"
                 elif action == "publish":
-                    pr["number"] = submit_on_github(self.store, run, settings.github)
+                    pr["number"] = submit_on_github(self.store, run, settings.github, guard=guard)
                     run["phase"] = "pr_open"
                 elif action == "confirm":
-                    pr["merged"] = submit_on_github(self.store, run, settings.github, confirm=True)
+                    pr["merged"] = submit_on_github(
+                        self.store, run, settings.github, guard=guard, confirm=True
+                    )
                     run["phase"] = "merged"
             del record["pending"]
             save(self.store, sql, run, run["phase"], revision)
 
-    def _deploy(self, sql, run, settings, pending):
+    def _deploy(self, sql, run, settings, pending, guard):
         record = run["delivery"]
         repository.verify_export(self.store, record["pr"], run["code"], merged=not settings.github)
         stage = pending["action"]
@@ -372,26 +389,27 @@ class Delivery:
         files = artifact_files(run)
         if record["artifact"] != fingerprint(files):
             raise Conflict("Artifact has changed")
-        for earlier in record["receipts"]:
+        for earlier in [] if "failed" in pending else record["receipts"]:
             previous = self.provider(sql, run, settings.destinations[earlier["stage"]])
             actual = deployments.inspect_slot(previous)
-            if actual.release != {
-                "operation": earlier["operation"],
-                "artifact": record["artifact"],
-                "files": files,
-            } or not previous.healthy(actual.release):
+            if (
+                actual.release != deployments.release(earlier["operation"], files)
+                or actual.operation != earlier["operation"]
+                or not previous.healthy(actual)
+                or deployments.inspect_slot(previous) != actual
+            ):
                 raise Conflict("Previously verified deployment changed or became unhealthy")
         provider = self.provider(sql, run, dest)
-        release = {"operation": pending["revision"], "artifact": record["artifact"], "files": files}
-        config.check_operator(sql)
-        result = deployments.reconcile(
-            provider, pending, release, can_install=time.time() < pending["expires"]
-        )
+        release = deployments.release(pending["revision"], files)
+        result = deployments.reconcile(provider, pending, release, guard=guard)
+        if result == "rollback_required":
+            return result
         record["receipts"].append(
             {
                 **dest.model_dump(),
                 "stage": stage,
                 "operation": pending["revision"],
+                "receipt": pending["revision"] + ("-rollback" if result == "rolled_back" else ""),
                 "artifact": record["artifact"],
                 "outcome": result,
                 "ts": int(time.time()),

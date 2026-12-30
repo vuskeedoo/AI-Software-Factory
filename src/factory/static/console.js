@@ -259,6 +259,7 @@ async function detail(id){
       if(view.review_snapshot!==r.review_snapshot)throw Error("This run changed. Refresh before deciding.");
       deliveryPanel(panel,r,view);
     } catch(e) {
+      if(v!==epoch)return;
       panel.append(hint(e.message),button("Refresh review",()=>detail(id),"secondary"));
     }
   }
@@ -281,9 +282,10 @@ function deliveryPanel(panel,r,view){
   const record=r.delivery || {},pr=record.pr;
   const labels={approve:"Approve",changes:"Request changes",reject:"Reject",merge:"Merge local PR",
     dev:"Deploy to dev",stage:"Promote to stage",prod:"Promote to prod",lesson:"Save lesson"};
-  const source=view.source || record.source, target=view.github || record.github || "Private local mirror";
-  const destinations=view.destinations || record.destinations || {};
-  if(source)panel.append(hint(target+" · "+source.path),el("code","Base "+source.base+"\nArtifact "+(view.artifact || record.artifact)));
+  const latest=record.decisions?.at(-1);
+  const source=view.source || latest?.source, target=view.github || latest?.github || "Private local mirror";
+  const destinations=view.destinations || latest?.destinations || {};
+  if(source)panel.append(hint(target+" · "+source.path),el("code","Base "+source.base+"\nArtifact "+(view.artifact || latest.artifact)));
   if(pr)panel.append(details(pr.number?"GitHub PR #"+pr.number:"Application branch",pr.branch+"\nHead "+pr.head+(pr.merged?"\nMerged "+pr.merged:""),true));
   const stages=box("stats");
   for(const stage of ["dev","stage","prod"]){
@@ -296,7 +298,8 @@ function deliveryPanel(panel,r,view){
   }
   if(stages.children.length)panel.append(stages);
   if(record.decisions?.length)panel.append(details("Decision history",record.decisions.map(d=>
-    date(d,"ts")+"  "+d.actor+" · "+d.action+"\n"+d.head+(d.reason?"\n"+d.reason:"")).join("\n\n")));
+    date(d,"ts")+"  "+d.actor+" · "+d.action+"\n"+d.head+"\n"+(d.github || "Private local mirror")+" · "+d.source.path+
+    "\n"+Object.entries(d.destinations).map(([k,v])=>k+" "+v.provider+"/"+v.account).join(" · ")+(d.reason?"\n"+d.reason:"")).join("\n\n")));
   if(record.proposal)panel.append(title("Project lesson"),hint(record.proposal));
   if(record.lesson)panel.append(hint("Lesson recorded. Manage active rules in Project memory."));
   if(r.phase==="rejected")panel.append(hint("Rejected. This run has ended."));
@@ -316,7 +319,7 @@ function deliveryPanel(panel,r,view){
   const actions=box("actions"),message=hint("");
   message.setAttribute("role","status");
   for(const [action,revision] of Object.entries(view.actions)){
-    const dest=destinations[action],label=labels[action];
+    const dest=destinations[action],label=record.pending?.failed ? "Restore "+action : labels[action];
     if(!label)continue;
     const where=dest ? dest.provider+" / "+dest.account : action==="lesson" ? r.project : target;
     actions.append(button((view.reconcile?"Retry · ":"")+label,async()=>{

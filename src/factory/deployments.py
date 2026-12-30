@@ -1,7 +1,7 @@
 """Versioned release slots. Credentials belong to the operator's injected clients."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Literal, Protocol
 
 import httpx
@@ -17,16 +17,28 @@ class Destination(BaseModel):
     account: str = Field(pattern=r"^[a-z][a-z0-9-]{0,60}[a-z0-9]$")
 
 
+class Release(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operation: str = Field(min_length=1)
+    artifact: str
+    files: dict[str, str]
+
+
+def release(operation, files):
+    return Release(operation=operation, artifact=fingerprint(files), files=files).model_dump()
+
+
 @dataclass(frozen=True)
 class Slot:
     version: str
     release: dict
+    operation: str = "empty"
 
 
 class Provider(Protocol):
     def read(self) -> Slot: ...
     def install(self, expected: Slot, desired: dict, operation: str) -> None: ...
-    def healthy(self, release: dict) -> bool: ...
+    def healthy(self, slot: Slot) -> bool: ...
 
 
 class Local:
@@ -36,20 +48,23 @@ class Local:
         self.sql, self.key = sql, project + "/" + account
 
     def read(self):
-        value = self.sql("SELECT version,body FROM environments WHERE slot=?", (self.key,)).first()
-        return Slot(str(value[0]), json.loads(value[1])) if value else Slot("0", {})
+        value = self.sql(
+            "SELECT version,body,operation FROM environments WHERE slot=?", (self.key,)
+        ).first()
+        return Slot(str(value[0]), json.loads(value[1]), value[2]) if value else Slot("0", {})
 
     def install(self, expected, desired, operation):
         if self.read() != expected:
             raise Conflict("Destination changed. Refresh the review.")
         self.sql(
-            "INSERT OR REPLACE INTO environments VALUES(?,?,?)",
-            (self.key, int(expected.version) + 1, json.dumps(desired)),
+            "INSERT OR REPLACE INTO environments VALUES(?,?,?,?)",
+            (self.key, int(expected.version) + 1, json.dumps(desired), operation),
         )
 
-    def healthy(self, release):
-        if self.read().release != release:
+    def healthy(self, slot):
+        if self.read() != slot:
             return False
+        release = slot.release
         if not release:
             return True
         files = release["files"]
@@ -60,7 +75,7 @@ class Local:
 
 
 class Kubernetes:
-    """A dedicated, mutable ConfigMap with one release key and a separate health reporter."""
+    """Dedicated ConfigMap with the last mutation receipt and a separate health reporter."""
 
     def __init__(self, client: httpx.Client, project, account):
         self.client = client
@@ -68,7 +83,12 @@ class Kubernetes:
 
     def read(self):
         obj = self.client.get(self.path).raise_for_status().json()
-        return Slot(obj["metadata"]["resourceVersion"], json.loads(obj["data"]["release"]))
+        data = obj["data"]
+        return Slot(
+            obj["metadata"]["resourceVersion"],
+            json.loads(data["release"]),
+            data["factoryOperation"],
+        )
 
     def install(self, expected, desired, operation):
         self.client.patch(
@@ -76,13 +96,16 @@ class Kubernetes:
             headers={"Content-Type": "application/merge-patch+json"},
             json={
                 "metadata": {"resourceVersion": expected.version},
-                "data": {"release": json.dumps(desired, sort_keys=True)},
+                "data": {
+                    "release": json.dumps(desired, sort_keys=True),
+                    "factoryOperation": operation,
+                },
             },
         ).raise_for_status()
 
-    def healthy(self, release):
+    def healthy(self, slot):
         data = self.client.get(self.path + "-health").raise_for_status().json()["data"]
-        if data["operation"] != release.get("operation", "empty") or data["ready"] not in (
+        if data["operation"] != slot.operation or data["ready"] not in (
             "true",
             "false",
         ):
@@ -99,7 +122,8 @@ class Enterprise:
 
     def read(self):
         result = self.client.get(self.path).raise_for_status()
-        return Slot(result.headers["ETag"], result.json()["release"])
+        data = result.json()
+        return Slot(result.headers["ETag"], data["release"], data["operation"])
 
     def install(self, expected, desired, operation):
         self.client.put(
@@ -108,52 +132,67 @@ class Enterprise:
             json={"release": desired},
         ).raise_for_status()
 
-    def healthy(self, release):
+    def healthy(self, slot):
         health = self.client.get(self.path + "/health").raise_for_status().json()
-        if (
-            health["operation"] != release.get("operation", "empty")
-            or type(health["healthy"]) is not bool
-        ):
+        if health["operation"] != slot.operation or type(health["healthy"]) is not bool:
             raise Conflict("Waiting for a matching enterprise health report")
         return health["healthy"]
 
 
 def inspect_slot(provider):
     slot = provider.read()
-    if not isinstance(slot.version, str) or not slot.version or not isinstance(slot.release, dict):
+    if (
+        not isinstance(slot.version, str)
+        or not slot.version
+        or not isinstance(slot.release, dict)
+        or not isinstance(slot.operation, str)
+        or not slot.operation
+    ):
         raise Conflict("Unrecognized deployment state")
     if slot.release:
-        value = slot.release
-        if not (
-            set(value) == {"operation", "files", "artifact"}
-            and isinstance(value["operation"], str)
-            and value["operation"]
-            and isinstance(value["files"], dict)
-            and value["artifact"] == fingerprint(value["files"])
-        ):
+        value = Release.model_validate(slot.release)
+        if value.artifact != fingerprint(value.files):
             raise Conflict("Cannot identify previous release")
     return slot
 
 
-def reconcile(provider, pending, desired, *, can_install):
+def reconcile(provider, pending, desired, *, guard):
     """Recover lost responses by reading the destination. Never overwrite a third release."""
     before = Slot(**pending["before"])
     current = inspect_slot(provider)
     operation = desired["operation"]
+    if "failed" in pending:
+        # A recorded failure is final, even if the failed release later reports healthy.
+        failed = Slot(**pending["failed"])
+        rollback = operation + "-rollback"
+        if current == failed:
+            guard()
+            provider.install(failed, before.release, rollback)
+            current = inspect_slot(provider)
+        if (
+            current.operation != rollback
+            or current.release != before.release
+            or current.version in {before.version, failed.version}
+        ):
+            raise Conflict("Unknown rollback receipt. Reconcile without overwriting it.")
+        if not provider.healthy(current) or inspect_slot(provider) != current:
+            raise Conflict("Rollback health unconfirmed. Inspect the target before retrying.")
+        return "rolled_back"
     if current == before:
-        if not can_install:
-            raise Conflict("Approval expired before installation")
-        if before.release and not provider.healthy(before.release):
+        if before.release and not provider.healthy(before):
             raise Conflict("Previous release is unhealthy. Recover the destination first.")
+        guard()
         provider.install(before, desired, operation)
         current = inspect_slot(provider)
-    if current.release == desired:
-        if provider.healthy(desired) and inspect_slot(provider) == current:
-            return "healthy"
-        provider.install(current, before.release, operation + "-rollback")
-        current = inspect_slot(provider)
-    if current.release != before.release or current.version == before.version:
+    if (
+        current.release != desired
+        or current.operation != operation
+        or current.version == before.version
+    ):
         raise Conflict("Unknown destination receipt. Reconcile without overwriting it.")
-    if not provider.healthy(before.release) or inspect_slot(provider) != current:
-        raise Conflict("Rollback health unconfirmed. Inspect the target before retrying.")
-    return "rolled_back"
+    if not provider.healthy(current):
+        pending["failed"] = asdict(current)
+        return "rollback_required"
+    if inspect_slot(provider) != current:
+        raise Conflict("Destination changed during verification")
+    return "healthy"

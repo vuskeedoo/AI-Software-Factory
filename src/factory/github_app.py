@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+from datetime import datetime
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -63,6 +64,7 @@ class GitHubApp:
             and repo["default_branch"] == "main"
             and repo["pull_request_creation_policy"] == "collaborators_only"
             and repo["allow_auto_merge"] is False
+            and repo["allow_merge_commit"] is True
             and self.read(self.repo + "/actions/permissions")["enabled"] is False
             and rules["enforce_admins"]["enabled"] is True
             and rules["allow_force_pushes"]["enabled"] is False
@@ -73,6 +75,7 @@ class GitHubApp:
             and not any(reviews.get("bypass_pull_request_allowances", {}).values())
         ):
             raise Conflict("Check repository identity, review protection and disabled Actions")
+        return reviews["required_approving_review_count"]
 
     def check_pull(self, item, pr):
         for key, ref in (("head", pr["branch"]), ("base", "main")):
@@ -86,7 +89,7 @@ class GitHubApp:
         ):
             raise Conflict("Unexpected pull request author, commit or state")
 
-    def open(self, pr):
+    def open(self, pr, *, guard):
         self.protection()
         for branch, expected in [
             ("main", pr["base"]),
@@ -129,6 +132,7 @@ class GitHubApp:
             if matches:
                 item = matches[0]
             else:
+                guard()
                 item = (
                     client.post(
                         path,
@@ -156,13 +160,41 @@ class GitHubApp:
                 raise Conflict("Pull request is closed or no longer matches the reviewed base")
             return int(item["number"])
 
+    def verify_reviews(self, item, pr, required):
+        reviews = self.read(self.repo + f"/pulls/{pr['number']}/reviews?per_page=100")
+        if not isinstance(reviews, list) or len(reviews) >= 100:
+            raise Conflict("Cannot establish complete review history")
+        merged = datetime.fromisoformat(item["merged_at"])
+        # The API lists reviews chronologically. Only the last decisive review per person counts.
+        voters = {}
+        for review in reviews:
+            if review["state"] not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                continue
+            user = review["user"]
+            if user["type"] != "User" or user["login"] == item["user"]["login"]:
+                continue
+            if datetime.fromisoformat(review["submitted_at"]) <= merged:
+                voters[user["id"]] = (
+                    review["state"] == "APPROVED"
+                    and review["commit_id"] == pr["head"]
+                    and review["author_association"] in ("OWNER", "MEMBER", "COLLABORATOR")
+                )
+        if sum(voters.values()) < required:
+            raise Conflict("Missing independent human approval for the reviewed head")
+
     def confirm(self, pr):
-        self.protection()
+        required = self.protection()
         item = self.read(self.repo + "/pulls/" + str(pr["number"]))
         self.check_pull(item, pr)
         sha = item["merge_commit_sha"]
-        if not item.get("merged_at") or not re.fullmatch("[0-9a-f]{40}", sha or ""):
+        if (
+            not item.get("merged_at")
+            or item.get("merged") is not True
+            or item["state"] != "closed"
+            or not re.fullmatch("[0-9a-f]{40}", sha or "")
+        ):
             raise Conflict("Waiting for an independent protected merge on GitHub")
+        self.verify_reviews(item, pr, required)
         commit = self.read(self.repo + "/git/commits/" + sha)
         if (
             self.read(self.repo + "/branches/main")["commit"]["sha"] != sha
@@ -173,12 +205,15 @@ class GitHubApp:
         return sha
 
 
-def submit_on_github(store, run, target, *, confirm=False):
+def submit_on_github(store, run, target, *, guard, confirm=False):
     pr = run["delivery"]["pr"]
     verify_export(store, pr, run["code"])
     app = GitHubApp(target)
     try:
-        return app.confirm(pr) if confirm else app.open(pr)
+        result = app.confirm(pr) if confirm else app.open(pr, guard=guard)
+        if confirm:
+            guard()
+        return result
     except (
         KeyError,
         IndexError,

@@ -1,6 +1,5 @@
 """Import trusted local Git objects into a private bare repository. Never check out target code."""
 
-import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -26,44 +25,11 @@ class Application(BaseModel):
 
 
 def git(folder, *args, data=None):
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper()
-        in {
-            "PATH",
-            "SYSTEMROOT",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-            "HOME",
-            "LANG",
-        }
-    }
-    env.update(
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_TERMINAL_PROMPT="0",
-        GIT_NO_REPLACE_OBJECTS="1",
-        GIT_ALLOW_PROTOCOL="file",
-    )
     try:
         return subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=" + os.devnull,
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "user.name=Local factory",
-                "-c",
-                "user.email=factory@example.invalid",
-                *args,
-            ],
+            workspace.git_command(*args),
             cwd=folder,
-            env=env,
+            env=workspace.git_environment(),
             input=data,
             capture_output=True,
             timeout=25,
@@ -108,7 +74,7 @@ class Repository:
         name = "built-in" if self.built_in else fingerprint(str(self.folder))
         return {"source": name, "base": self.base, "path": self.selector}
 
-    def stage(self, store, run, revision):
+    def stage(self, store, run, revision, *, guard):
         """Leave unrelated objects untouched. Export only the reviewed selector change."""
         key = run["id"] + "-" + revision[:16]
         root = store.root / "exports" / (key + ".git")
@@ -146,6 +112,7 @@ class Repository:
                 "-m",
                 "Restrict completed exports to their tenant",
             )
+            guard()
             git(root, "update-ref", ref, head, "0" * 40)
         pr = {
             "branch": branch,
@@ -179,9 +146,10 @@ def verify_export(store, pr, code, *, merged=False):
     return root
 
 
-def merge_local(store, pr, code):
+def merge_local(store, pr, code, *, guard):
     # A crash can leave the private ref updated before the SQLite receipt is durable.
     root = verify_export(store, pr, code, merged=None)
     if oid(root, "rev-parse", "refs/heads/main") != pr["head"]:
+        guard()
         git(root, "update-ref", "refs/heads/main", pr["head"], pr["base"])
     verify_export(store, pr, code, merged=True)
