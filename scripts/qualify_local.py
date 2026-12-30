@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from factory import agents, workspace
+from factory.display_time import readable
 from factory.flow import Factory
 from factory.store import Store
 
@@ -40,7 +41,8 @@ def drill(root):
         result["policy"] and result["proof"]["passed"] and not result["negative"]["passed"],
         "Missing proof",
     )
-    print(json.dumps({k: result[k] for k in ("negative", "proof", "scans", "policy")}), flush=True)
+    evidence = {k: result[k] for k in ("negative", "proof", "scans", "policy")}
+    print(json.dumps(readable(evidence, original.zone())), flush=True)
 
     # Restore a quiescent synthetic snapshot on a new path, then start a different session.
     recovery_start = time.monotonic()

@@ -6,6 +6,8 @@ import json
 import time
 from pathlib import Path
 
+from .display_time import stamp
+
 DATASOURCE = {"type": "grafana-testdata-datasource", "uid": "factory-snapshot"}
 
 
@@ -36,9 +38,10 @@ def export(store, destination):
     boards = root / "boards"
     for folder in (boards, root / "provisioning/dashboards", root / "provisioning/datasources"):
         folder.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    zone = store.zone()
+    generated = stamp(time.time(), zone)
     rows = [["Run", "State", "Model", "Tokens", "Attempts", "Active ms"]]
-    traces = [["Run", "Event", "UTC"]]
+    traces = [["Run", "Event", f"Time ({zone.key})"]]
     timings = [["Run", "Role", "Duration ms", "Model"]]
     for summary in store.recent():
         rid = summary["id"]
@@ -47,9 +50,7 @@ def export(store, destination):
             [rid[:10], r["phase"], r["model"], store.tokens(rid), r["repairs"], r["active_ms"]]
         )
         for event in store.history(rid):
-            traces.append(
-                [rid[:10], event["kind"], time.strftime("%H:%M:%S", time.gmtime(event["ts"]))]
-            )
+            traces.append([rid[:10], event["kind"], stamp(event["ts"], zone)])
         for item in r["roles"]:
             timings.append([rid[:10], item["role"], item["ms"], r["model"]])
     for uid, title, table in (
@@ -63,7 +64,7 @@ def export(store, destination):
             "schemaVersion": 39,
             "editable": False,
             "tags": ["software-factory", "local-snapshot"],
-            "panels": [panel(1, "Local snapshot · " + stamp, table)],
+            "panels": [panel(1, "Local snapshot · " + generated, table)],
         }
         (boards / f"{uid}.json").write_text(json.dumps(data), encoding="utf8")
     ds = {

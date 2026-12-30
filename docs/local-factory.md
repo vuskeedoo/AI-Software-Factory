@@ -5,15 +5,17 @@ Follow [Quick start](../README.md) from a trusted checkout. Run the examples bel
 ## Try the workflow
 
 1. Start the loopback console with `factory start` and issue `factory login` in a second terminal. The one-time code expires after 15 minutes. Sign out when finished. Stop the foreground server with Ctrl+C.
-2. Choose **New request**. Use the default tenant export. Local Ollama must already serve `qwen3:4b` or `qwen3:8b`. Select **fixture** to use scripted agent responses, labeled separately. A model failure pauses the run.
+2. Choose **New request**. Use the default tenant export. The console, CLI and API default to `qwen3:8b`. Select `qwen3:4b` for a smaller model or **fixture** for scripted responses. Run `factory doctor` to see which models Ollama can serve locally. If the selected model is unavailable, the run pauses without switching models.
 3. Inspect the request, clarification and proposed defaults. Select **Answer a question or revise scope** to record a clarification. This supersedes the draft, retires its promoted decision and requires fresh approvals. The CLI equivalent is `factory revise <run-id> <revision> "Only manual downloads for the requester"`. Approve the exact spec to draft a plan. Inspect the plan. Its approval authorizes the isolated sample only. The software agent chooses a bounded filter expression. The platform and QA agents provide independent assessments. Mandatory tests live outside the editable workspace.
 4. The local Git repo for the run starts with a seeded tenant error. The factory verifies that the protected guest test fails on the seed and passes on the new selector. Checkov examines the example Kubernetes manifest. Trivy examines the staged service, selector and manifest for secrets and inventories the factory dependency lock. A missing package invalidates its report. OPA evaluates the local review decision. No deployment or real PR is created.
 5. Select **Record approved rule** to promote the approved tenant rule. Submit a scheduled export request in the same project. Check the cited source. The second request requires fresh decisions and cannot implement scheduling. A different project receives no prior rule.
 
 ## CLI equivalent
 
+Run `factory build` for Qwen3 8B or use `factory build --model qwen3:4b` for Qwen3 4B. Resuming or revising an existing run keeps its original model.
+
 ```powershell
-factory build --model qwen3:4b
+factory build
 factory status
 factory status <run-id>
 factory approve <run-id> <spec-revision>
@@ -25,6 +27,25 @@ factory memory --project documents
 ```
 
 Use the revision printed at each decision. Each `work` resumes the next durable step. The process saves state between agent calls. Excess work enters a durable waiting state. The console polls for capacity every two seconds. With only the CLI open, resume the waiting ID with `factory work <run-id>`. After an abrupt stop, a lease may take ten minutes to expire. Recovery charges the uncertain interval since the last checkpoint, capped at the lease duration. Check the remaining allowance before resuming. Resuming can rerun an interrupted check. No external deployment is supported. Review the generated work item and Git history in `$FACTORY_HOME/runs/<run-id>`. A CLI pause exits with code 2.
+
+## Dates and logs
+
+The factory displays local dates with seconds, a zone label and a UTC offset, for example `2026-12-28 21:01:22 PST (UTC-08:00)`. The default is `America/Los_Angeles`. It switches between PST in winter and PDT in summer. During the fall clock change, the UTC offset distinguishes the two occurrences of the same local time.
+
+Select **Time zone** in the operator console, preview a zone and select **Save time zone**. The CLI uses the same preference, stored in the private factory database. It applies to all projects under that factory home and survives restarts. After a CLI change, refresh open browser tabs. Regenerate Grafana snapshots to pick up changes. A console running the previous version needs a restart after installing the updated dependency lock.
+
+```powershell
+factory timezone
+factory timezone America/New_York
+factory timezone America/Los_Angeles
+factory logs
+factory logs <run-id>
+factory --raw-timestamps status <run-id>
+```
+
+Use an IANA time zone name or UTC. The shortcuts PT, PST and PDT all select Pacific Time with daylight saving. The CLI formats invitation redemption and expiry, run updates, event history, memory expiry and scanner database dates. **Run history** in the console shows timestamped steps. `factory logs` shows operator events including invitation deadlines when recorded. Keep audit output private.
+
+The preference only changes how times appear. Stored audit records, API timestamps, access checks, lease durations and midnight UTC budget resets retain their original meaning. API responses keep timestamp values and supply formatted labels such as `expires_display` alongside them. For scripts, place `--raw-timestamps` before the CLI command to preserve the previous timestamp and event detail formats.
 
 ## Prepare the isolated build
 

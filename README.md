@@ -20,7 +20,9 @@ python -m venv .venv
 
 For subsequent sessions, `./Start-Factory.ps1` starts the console and prints one private sign-in code in your terminal. Keep that terminal out of recordings and screen shares.
 
-Open [the local console](http://127.0.0.1:8765). In a second terminal in this directory run `.\.venv\Scripts\factory.exe login`. Use the one-time code with the name `operator`. Choose **New request** and the default export. Use an installed Qwen3 model for live reasoning or select **fixture** for scripted responses. See [the build prerequisites](docs/local-factory.md) before approving implementation.
+Open [the local console](http://127.0.0.1:8765). In a second terminal in this directory run `.\.venv\Scripts\factory.exe login`. Use the one-time code with the name `operator`. Choose **New request** and the default export. New requests use **Qwen3 8B** by default. Select **qwen3:4b** to use less memory or **fixture** for scripted responses. Live inference requires the selected model in local Ollama. See [the build prerequisites](docs/local-factory.md) before approving implementation.
+
+Times default to Pacific Time (`America/Los_Angeles`, PST or PDT). Use **Time zone** in the operator console or run `.\.venv\Scripts\factory.exe timezone` to check the saved preference. See [dates and logs](docs/local-factory.md#dates-and-logs) for other zones and machine-readable output.
 
 ## The demonstration
 

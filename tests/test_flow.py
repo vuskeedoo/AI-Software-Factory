@@ -3,13 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from factory import agents, gates, sandbox, workspace
+from factory.cli import parser
 from factory.flow import Factory
 from factory.store import Conflict, Limits, Store, fingerprint
-
-
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path)
 
 
 def start(f, **extra):
@@ -125,15 +121,29 @@ def test_regression_repaired_in_same_branch(store, checks, monkeypatch):
     assert final["phase"] == "fixture_verified" and final["repairs"] == 1
 
 
-def test_unavailable_model_pauses_without_fallback(store, monkeypatch):
-    def offline(*args, **kwargs):
+def test_cli_model_choices():
+    cli = parser()
+    for mode in agents.MODES:
+        assert cli.parse_args([mode]).model == "qwen3:8b"
+        assert cli.parse_args([mode, "--model", "qwen3:4b"]).model == "qwen3:4b"
+
+
+@pytest.mark.parametrize(
+    "options,expected", [({}, "qwen3:8b"), ({"model": "qwen3:4b"}, "qwen3:4b")]
+)
+def test_unavailable_model_pauses_without_fallback(store, monkeypatch, options, expected):
+    attempted = []
+
+    def offline(*args, json, **kwargs):
+        attempted.append(json["model"])
         raise agents.httpx.ConnectError("offline")
 
     monkeypatch.setattr(agents.httpx.Client, "post", offline)
-    f = Factory(store)
-    result = f.work(f.submit(agents.Request())["id"])
+    rid = Factory(store).submit(agents.Request(**options))["id"]
+    result = Factory(Store(store.root)).work(rid)
+    assert attempted == [expected]
     assert result["phase"] == "paused"
-    assert result["model"] == "qwen3:4b" and result["documents"] == {}
+    assert result["model"] == expected and result["documents"] == {}
     assert store.tokens(result["id"]) == 4096
 
 

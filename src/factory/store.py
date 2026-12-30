@@ -12,6 +12,7 @@ from sqlalchemy.pool import NullPool
 
 from .access import Access, fingerprint, new_id
 from .budget import STEPS, Budgets, Conflict, Limits, capacity, profile
+from .display_time import PACIFIC, time_zone
 
 actor = ContextVar("factory_actor", default="local-owner")
 WORKABLE = {"queued", "planning", "building", "paused", "waiting"}
@@ -22,6 +23,7 @@ def home():
 
 
 SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS worker_slots(run TEXT PRIMARY KEY,scope TEXT)",
     "CREATE TABLE IF NOT EXISTS profiles(version INTEGER PRIMARY KEY, scope TEXT, body TEXT)",
     "CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, project TEXT, phase TEXT, body TEXT, updated INTEGER, lease TEXT, until INTEGER)",
@@ -63,6 +65,18 @@ class Store(Budgets, Access):
             "INSERT INTO events(ts,run,kind,detail,actor) VALUES(?,?,?,?,?)",
             (int(time.time()), run, kind, detail, actor.get()),
         )
+
+    def zone(self):
+        with self.engine.connect() as conn:
+            name = conn.exec_driver_sql("SELECT value FROM settings WHERE name='timezone'").scalar()
+        return time_zone(name or PACIFIC)
+
+    def set_zone(self, name):
+        zone = time_zone(name)
+        with self.tx() as sql:
+            sql("INSERT OR REPLACE INTO settings VALUES ('timezone',?)", (zone.key,))
+            self.event(sql, "operator", "time zone changed", zone.key)
+        return zone
 
     def history(self, run):
         with self.tx() as sql:

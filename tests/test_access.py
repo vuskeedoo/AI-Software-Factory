@@ -2,32 +2,16 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from fastapi.testclient import TestClient
 
-from factory.api import app_for
 from factory.observability import export
-from factory.store import Conflict, Store
+from factory.store import Conflict
 
 
-@pytest.fixture
-def pair(tmp_path):
-    store = Store(tmp_path)
-    with TestClient(
-        app_for(store), base_url="http://127.0.0.1", headers={"X-Factory": "local"}
-    ) as client:
-        yield store, client
-
-
-def sign(client, invite):
-    return client.post("/api/session", json={k: invite[k] for k in ("name", "code")})
-
-
-def test_guest_cannot_access_operator_state(pair):
-    store, client = pair
+def test_guest_cannot_access_operator_state(store, client, sign_in):
     assert client.get("/api/runs").status_code == 401
     ticket = store.invite("operator")
-    assert sign(client, ticket).json()["role"] == "guest"
-    assert sign(client, ticket).status_code == 409
+    assert sign_in(ticket).json()["role"] == "guest"
+    assert sign_in(ticket).status_code == 409
     assert client.get("/api/replay").status_code == 200
     for path in ("runs", "guests", "limits", "memory/documents"):
         assert client.get("/api/" + path).status_code == 403
@@ -39,8 +23,7 @@ def test_guest_cannot_access_operator_state(pair):
     assert store.principal(other)["role"] == "guest"
 
 
-def test_guest_code_race_and_wrong_identity(pair):
-    store, _ = pair
+def test_guest_code_race_and_wrong_identity(store):
     ticket = store.invite("reviewer")
     with pytest.raises(Conflict):
         store.redeem("different", ticket["code"])
@@ -56,26 +39,35 @@ def test_guest_code_race_and_wrong_identity(pair):
     assert ticket["code"] not in str(store.visitors()) + str(store.history("operator"))
 
 
-def test_expiration(pair):
-    store, client = pair
+def test_expiration(store, client, sign_in):
     ticket = store.invite("guest")
     with store.tx() as sql:
         sql("UPDATE guests SET redeem_until=0")
-    assert sign(client, ticket).status_code == 409
-    assert sign(client, store.invite("guest2")).status_code == 200
+    assert sign_in(ticket).status_code == 409
+    assert sign_in(store.invite("guest2")).status_code == 200
     with store.tx() as sql:
         sql("UPDATE guests SET expires=0")
     assert client.get("/api/session").status_code == 401
 
 
-def test_owner_workflow_and_export(pair, tmp_path):
-    store, client = pair
+def test_api_model_catalog_default_and_override(store, client, sign_in):
+    sign_in(store.invite("operator", operator=True))
+    catalog = client.get("/api/catalog").json()
+    assert catalog["default_model"] == "qwen3:8b"
+    assert {"qwen3:8b", "qwen3:4b", "fixture"} <= set(catalog["models"])
+    assert client.post("/api/runs", json={}).json()["model"] == catalog["default_model"]
+    selected = client.post("/api/runs", json={"model": "qwen3:4b"}).json()
+    assert selected["model"] == "qwen3:4b"
+    assert client.post("/api/runs", json={"model": "unknown"}).status_code == 422
+
+
+def test_owner_workflow_and_export(store, client, sign_in, tmp_path):
     assert client.get("/", headers={"host": "unrelated.invalid"}).status_code == 400
     assert (
         client.post("/api/runs", headers={"Origin": "https://example.invalid"}, json={}).status_code
         == 403
     )
-    sign(client, store.invite("operator", operator=True))
+    sign_in(store.invite("operator", operator=True))
     work = client.post(
         "/api/runs", json={"model": "fixture", "request": "Export private label 7384"}
     ).json()
@@ -99,10 +91,9 @@ def test_owner_workflow_and_export(pair, tmp_path):
     assert client.get(path).status_code == 401
 
 
-def test_audit_has_attribution_without_secrets(pair):
-    store, client = pair
+def test_audit_has_attribution_without_secrets(store, client, sign_in):
     operator = store.invite("owner", operator=True)
-    sign(client, operator)
+    sign_in(operator)
     rid = client.post("/api/runs", json={"model": "fixture"}).json()["id"]
     path = f"/api/runs/{rid}"
     revision = client.post(path + "/work", json={}).json()["revision"]
@@ -113,7 +104,7 @@ def test_audit_has_attribution_without_secrets(pair):
     end = int(time.time()) + 3595
     visitor = client.post("/api/guests", json={"name": "guest", "hours": 1, "expires": end}).json()
     assert visitor["expires"] == end
-    assert sign(client, visitor).status_code == 200
+    assert sign_in(visitor).status_code == 200
     assert client.post(path + "/approve", json={"revision": revision}).status_code == 403
     events = store.history("operator")
     assert events[-2]["kind"] == "redeemed" and events[-2]["detail"] == visitor["id"]
@@ -121,11 +112,10 @@ def test_audit_has_attribution_without_secrets(pair):
     assert visitor["code"] not in str(events) and operator["code"] not in str(events)
 
 
-def test_redemption_expires_while_waiting_for_database(pair, monkeypatch):
+def test_redemption_expires_while_waiting_for_database(store, monkeypatch):
     import time
     from contextlib import contextmanager
 
-    store, _ = pair
     ticket = store.invite("Guest")
     original = store.tx
 

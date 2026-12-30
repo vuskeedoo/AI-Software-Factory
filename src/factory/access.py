@@ -16,12 +16,17 @@ def new_id():
     return secrets.token_hex(12)
 
 
+def viewing_deadline(now: int, hours: int) -> int:
+    return now + 3600 * hours
+
+
 class Access:
     def invite(self, name, hours=24, *, operator=False, expires=None):
         if not name.strip() or len(name) > 64 or not 1 <= hours <= 168:
             raise Conflict("Specify a guest and a window of 1–168 hours")
         now = int(time.time())
-        end = now + 3600 * hours
+        redeem_until = now + 900
+        end = viewing_deadline(now, hours)
         if expires is not None:
             if not end - 300 <= expires <= end:
                 raise Conflict("Refresh the viewing window before confirming")
@@ -30,7 +35,7 @@ class Access:
         with self.tx() as sql:
             sql(
                 "INSERT INTO guests VALUES(?,?,?,?,?,NULL,0)",
-                (uid, name, fingerprint(code), now + 900, end),
+                (uid, name, fingerprint(code), redeem_until, end),
             )
             if operator:
                 sql("INSERT INTO owners VALUES (?)", (uid,))
@@ -39,14 +44,19 @@ class Access:
                 "operator",
                 "operator login issued" if operator else "invited",
                 json.dumps(
-                    {"id": uid, "scope": "operator" if operator else "replay", "expires": end}
+                    {
+                        "id": uid,
+                        "scope": "operator" if operator else "replay",
+                        "redeem_until": redeem_until,
+                        "expires": end,
+                    }
                 ),
             )
         return {
             "id": uid,
             "name": name,
             "code": code,
-            "redeem_until": now + 900,
+            "redeem_until": redeem_until,
             "expires": end,
         }
 
@@ -86,7 +96,8 @@ class Access:
             return [
                 dict(x)
                 for x in sql(
-                    "SELECT id,name,expires,revoked,session IS NOT NULL AS enrolled FROM guests WHERE id NOT IN (SELECT guest FROM owners) ORDER BY rowid DESC"
+                    "SELECT id,name,redeem_until,expires,revoked,session IS NOT NULL AS enrolled "
+                    "FROM guests WHERE id NOT IN (SELECT guest FROM owners) ORDER BY rowid DESC"
                 ).mappings()
             ]
 

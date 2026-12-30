@@ -19,7 +19,15 @@ const title = value => el("h2", value);
 const hint = text => el("p", text);
 const badge = (text, warn=false) => el("span", text, warn ? "pill warn" : "pill");
 const stat = (label, value) => box("stat", el("small", label), el("strong", value));
-const date = seconds => new Date(seconds * 1000).toLocaleString();
+const pacific = "America/Los_Angeles";
+function date(row,key) {
+  if(row[key+"_display"])return row[key+"_display"];
+  // The previous Python server may still be serving the updated static assets until restart.
+  const value=row[key];
+  const at=new Date(typeof value==="number" ? value*1000 : value);
+  return at.toLocaleString("en-US",{timeZone:pacific,timeZoneName:"short"});
+}
+const eventLog = run => run.history.map(x=>date(x,"ts")+"  "+x.kind).join("\n");
 function report(e) {
   byId("error").textContent = e.message;
   byId("error").hidden = false;
@@ -81,7 +89,7 @@ function enter(user){
   person=user;
   byId("error").hidden=true;
   const items=user.role==="operator"
-    ? [["Operations",operations],["New request",newRun],["Budgets",budgets],["Guest access",guests],["Demo replay",replay]]
+    ? [["Operations",operations],["New request",newRun],["Budgets",budgets],["Guest access",guests],["Time zone",timeZoneSettings],["Demo replay",replay]]
     : [["Demo replay",replay]];
   byId("nav").replaceChildren(...items.map(([label,action])=>button(label,async()=>{
     for(const node of byId("nav").children) node.classList.toggle("current",node.textContent===label);
@@ -89,6 +97,55 @@ function enter(user){
   })));
   byId("user").replaceChildren(button("Sign out",async()=>{ await api("logout",{}); login(); }));
   byId("nav").firstChild.click();
+}
+async function timeZoneSettings(){
+  const v=++epoch;
+  if (!person.timezone) {
+    page.replaceChildren(heading("Time zone"),hint("Restart the local console to enable saved time zone preferences."));
+    return;
+  }
+  const data=await api("timezone");
+  if(v!==epoch)return;
+  const label=el("label","Display time zone");
+  const select=el("select");
+  for(const name of [pacific,"UTC",...data.choices.filter(x=>x!==pacific && x!=="UTC")]){
+    const option=el("option",name===pacific ? "Pacific Time · America/Los_Angeles (PST / PDT)" : name);
+    option.value=name;
+    select.append(option);
+  }
+  select.value=data.timezone;
+  label.append(select);
+  const preview=hint(""),message=hint("");
+  message.setAttribute("role","status");
+  const save=button("Save time zone",async()=>{
+    const nav=byId("nav");
+    nav.inert=true;
+    select.disabled=true;
+    try {
+      const result=await api("timezone",{timezone:select.value});
+      if(v===epoch)message.textContent="Saved · "+result.timezone;
+    } finally {
+      nav.inert=false;
+      select.disabled=false;
+    }
+  });
+  select.onchange=async()=>{
+    const zone=select.value;
+    message.textContent="";
+    save.disabled=true;
+    try {
+      const result=await api("timezone/preview",{timezone:zone});
+      if(v!==epoch || zone!==select.value)return;
+      preview.textContent="Local preview · "+result.display;
+      save.disabled=false;
+    } catch(e) {
+      if(v===epoch && zone===select.value)report(e);
+    }
+  };
+  select.onchange();
+  page.replaceChildren(heading("Time zone"),
+    hint("Applies to this factory’s console, CLI and new Grafana snapshots. Access deadlines and budget resets stay unchanged."),
+    box("card",label,preview,save,message));
 }
 async function operations(){
   const v=++epoch, rows=await api("runs");
@@ -101,19 +158,21 @@ async function operations(){
   if (!rows.length) list.append(box("row",hint("No requests yet. Start a synthetic document export or watch the demo.")));
   for (const r of rows){
     const b=button("",()=>detail(r.id),"row");
-    b.append(box("",el("strong",r.project),el("span",r.id.slice(0,10)+"  ·  "+date(r.updated),"sub")),
+    b.append(box("",el("strong",r.project),el("span",r.id.slice(0,10)+"  ·  "+date(r,"updated"),"sub")),
       badge(r.phase.replaceAll("_"," "),r.phase==="paused"));
     list.append(b);
   }
   page.append(list);
 }
 async function newRun(){
-  epoch++;
+  const v=++epoch,catalog=await api("catalog");
+  if(v!==epoch)return;
   const [projectBox,project]=field("Project","documents");
   const [requestBox,request]=field("What do you want to build?",
     "Export only completed document jobs for the signed-in tenant as CSV.","textarea");
   const model=el("select");
-  for(const name of (await api("catalog")).models) model.append(el("option",name));
+  for(const name of catalog.models) model.append(el("option",name));
+  if(catalog.default_model)model.value=catalog.default_model;
   const label=el("label","Local model · fixture uses scripted responses");
   label.append(model);
   const start=button("Draft specification",async()=>{
@@ -130,7 +189,7 @@ async function work(id){
     const run=await api("runs/"+id);
     if(v!==epoch)return;
     page.replaceChildren(heading("Working locally"),hint("This can take a minute. Progress is checkpointed after each step."),
-      box("card",title(run.project),badge(run.model),el("pre",run.history.map(x=>x.kind).join("\n"))));
+      box("card",title(run.project),badge(run.model),el("pre",eventLog(run))));
   };
   const timer=setInterval(()=>refresh().catch(report),2000);
   try {await refresh();await pending;}
@@ -170,11 +229,19 @@ async function detail(id){
   if(r.resumable) docs.append(button("Resume run",()=>work(id)));
   if(state==="plan"&&!r.compatible)docs.append(hint("Outside the export sample. This request stops at planning."));
   page.append(docs);
-  if (r.git)page.append(box("card",title("Review evidence"),details("Local change",r.git.patch,true),
-    details("Verification",JSON.stringify({commit:r.git.head,negative:r.negative,candidate:r.proof,scans:r.scans,policy:r.policy},null,2),true)));
+  if (r.git){
+    const scans=r.scans && {...r.scans};
+    if (scans?.trivy_db) {
+      scans.trivy_db=date(scans,"trivy_db");
+      delete scans.trivy_db_display;
+    }
+    page.append(box("card",title("Review evidence"),details("Local change",r.git.patch,true),
+      details("Verification",JSON.stringify({commit:r.git.head,negative:r.negative,candidate:r.proof,scans,policy:r.policy},null,2),true)));
+  }
   const roles=box("card",title("Agent handoffs"));
   for(const item of r.roles) roles.append(details(item.role+" · "+item.ms+" ms",item.summary));
   page.append(roles);
+  page.append(details("Run history",eventLog(r)));
   const memory=box("card",title("Project memory"),hint(r.boundary));
   if (r.approvals.spec && state!=="superseded") memory.append(button("Record approved rule",async()=>{
     await api(path+"/remember",{revision:r.approvals.spec});
@@ -182,7 +249,7 @@ async function detail(id){
   },"secondary"));
   const rules=await api("memory/"+encodeURIComponent(r.project));
   if(v!==epoch)return;
-  for (const rule of rules) memory.append(box("row",el("code","Source "+rule.source),
+  for (const rule of rules) memory.append(box("row",box("",el("code","Source "+rule.source),hint("Expires "+date(rule,"expires"))),
     button("Retire",async()=>{await api("retire/"+rule.id,{}); await detail(id);},"secondary")));
   page.append(memory);
 }
@@ -227,14 +294,21 @@ async function guests(){
   const result=box("");
   page.replaceChildren(heading("Guest access"),hint("Visitors can view only the synthetic replay. Send the one-time code privately."),
     box("card",box("cols",n,h),button("Create invitation",async()=>{
-      const expires=Math.floor(Date.now()/1000)+3600*Number(hours.value);
-      if(!window.confirm("Invite "+name.value+" to view the replay until "+date(expires)+"?"))return;
-      const invite=await api("guests",{name:name.value,hours:Number(hours.value),expires});
-      result.replaceChildren(el("pre",invite.name+"\n"+invite.code+"\nRedeem before "+date(invite.redeem_until)),
+      const duration=Number(hours.value),visitor=name.value;
+      const preview=person.timezone ? await api("timezone/preview",{hours:duration})
+        : {at:Math.floor(Date.now()/1000)+3600*duration};
+      if(v!==epoch || !window.confirm("Invite "+visitor+" to view the replay until "+(preview.display || date(preview,"at"))+"?"))return;
+      const invite=await api("guests",{name:visitor,hours:duration,expires:preview.at});
+      result.replaceChildren(el("pre",invite.name+"\n"+invite.code+"\nRedeem before "+date(invite,"redeem_until")+"\nAccess expires "+date(invite,"expires")),
          button("Hide code and refresh",guests,"secondary"));
     }),result));
-  for(const r of rows)page.append(box("card row",box("",title(r.name),hint("Expires "+date(r.expires))),
-     r.revoked?badge("Revoked",true):button("Revoke",async()=>{await api("guests/"+r.id+"/revoke",{});await guests();},"secondary")));
+  for(const r of rows){
+    const info=box("",title(r.name));
+    if(!r.enrolled && !r.revoked && r.redeem_until)info.append(hint("Redeem before "+date(r,"redeem_until")));
+    info.append(hint("Access expires "+date(r,"expires")));
+    page.append(box("card row",info,
+      r.revoked?badge("Revoked",true):button("Revoke",async()=>{await api("guests/"+r.id+"/revoke",{});await guests();},"secondary")));
+  }
 }
 async function replay(step=0){
   const v=++epoch,data=await api("replay");

@@ -1,6 +1,7 @@
 """Loopback-only console, with separately scoped synthetic playback."""
 
 import asyncio
+import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -10,8 +11,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .agents import MODELS
+from .access import viewing_deadline
+from .agents import DEFAULT_MODEL, MODELS
 from .agents import Request as Work
+from .display_time import readable, stamp, time_zone, zones
 from .flow import Factory
 from .store import Conflict, Limits, Store, actor
 
@@ -34,6 +37,15 @@ class Approval(BaseModel):
     revision: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class TimeZone(BaseModel):
+    timezone: str = Field(min_length=1, max_length=100)
+
+
+class TimePreview(BaseModel):
+    timezone: str | None = Field(default=None, min_length=1, max_length=100)
+    hours: int = Field(default=0, ge=0, le=168)
+
+
 class Clarification(Approval):
     answer: str = Field(min_length=1, max_length=1200)
 
@@ -45,11 +57,14 @@ class Change(BaseModel):
     reason: str = Field(min_length=1, max_length=160)
 
 
-def principal(request: Request):
-    person = request.state.person
+def require_person(person):
     if person is None:
         raise HTTPException(401, "Sign in to continue")
     return person
+
+
+def principal(request: Request):
+    return require_person(request.state.person)
 
 
 signed_in = Depends(principal)
@@ -121,15 +136,23 @@ def app_for(store: Store):
     def index():
         return FileResponse(STATIC / "index.html")
 
+    def display(data):
+        return readable(data, store.zone(), keep_raw=True)
+
+    def session_info(person):
+        if person["role"] == "operator":
+            return {**person, "timezone": store.zone().key}
+        return person
+
     @app.post("/api/session")
     def signin(body: Login, response: Response):
         token = store.redeem(body.name, body.code)
         response.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/api")
-        return store.principal(token)
+        return session_info(require_person(store.principal(token)))
 
     @app.get("/api/session")
     def who(person=signed_in):
-        return person
+        return session_info(person)
 
     @app.post("/api/logout")
     def logout(response: Response, person=signed_in):
@@ -159,13 +182,27 @@ def app_for(store: Store):
 
     guard = [Depends(operator)]
 
+    @app.get("/api/timezone", dependencies=guard)
+    def timezone():
+        return {"timezone": store.zone().key, "choices": zones()}
+
+    @app.post("/api/timezone/preview", dependencies=guard)
+    def preview_time(data: TimePreview):
+        zone = time_zone(data.timezone) if data.timezone else store.zone()
+        at = viewing_deadline(int(time.time()), data.hours)
+        return {"at": at, "display": stamp(at, zone)}
+
+    @app.post("/api/timezone", dependencies=guard)
+    def set_timezone(data: TimeZone):
+        return {"timezone": store.set_zone(data.timezone).key}
+
     @app.get("/api/catalog", dependencies=guard)
     def catalog():
-        return {"models": MODELS}
+        return {"models": MODELS, "default_model": DEFAULT_MODEL}
 
     @app.get("/api/runs", dependencies=guard)
     def recent():
-        return store.recent()
+        return display(store.recent())
 
     @app.post("/api/runs", dependencies=guard)
     def create(data: Work):
@@ -173,11 +210,11 @@ def app_for(store: Store):
 
     @app.get("/api/runs/{rid}", dependencies=guard)
     def detail(rid: str):
-        return store.detail(rid)
+        return display(store.detail(rid))
 
     @app.post("/api/runs/{rid}/work", dependencies=guard)
     def advance(rid: str):
-        return factory.work(rid)
+        return display(factory.work(rid))
 
     @app.post("/api/runs/{rid}/revise", dependencies=guard)
     def revise(rid: str, body: Clarification):
@@ -185,7 +222,7 @@ def app_for(store: Store):
 
     @app.post("/api/runs/{rid}/approve", dependencies=guard)
     def approve(rid: str, body: Approval):
-        return factory.approve(rid, body.revision)
+        return display(factory.approve(rid, body.revision))
 
     @app.post("/api/runs/{rid}/remember", dependencies=guard)
     def remember(rid: str, body: Approval):
@@ -193,7 +230,7 @@ def app_for(store: Store):
 
     @app.get("/api/memory/{project}", dependencies=guard)
     def memory(project: str):
-        return store.recall(project)
+        return display(store.recall(project))
 
     @app.post("/api/retire/{uid}", dependencies=guard)
     def retire(uid: str):
@@ -214,11 +251,11 @@ def app_for(store: Store):
 
     @app.get("/api/guests", dependencies=guard)
     def visitors():
-        return store.visitors()
+        return display(store.visitors())
 
     @app.post("/api/guests", dependencies=guard)
     def invite(data: Invite):
-        return store.invite(data.name, data.hours, expires=data.expires)
+        return display(store.invite(data.name, data.hours, expires=data.expires))
 
     @app.post("/api/guests/{uid}/revoke", dependencies=guard)
     def revoke(uid: str):
